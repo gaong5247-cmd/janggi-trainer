@@ -91,6 +91,18 @@ standard Windows Python installation with Tcl/Tk. For a headless environment,
 use `--no-watch`. The external hanja artwork is bundled offline; see
 [artwork attribution and license](assets/janggi/ATTRIBUTION.md).
 
+### Fast local learning experiments
+
+For a short experimental generation, start with 32 games, 16 concurrent
+games, 16 visits and one training epoch. Increase parallel games only if
+memory and throughput measurements justify it. Fewer visits reduce search
+quality, so stronger final training and arena budgets should be tested
+separately. The evaluator now caches up to 8192 exact position histories
+(without root noise); set environment variable `JZ_EVAL_CACHE=0` to disable
+persistent caching for comparison. Training aggregates GPU metrics on-device
+until each epoch ends. Self-play prints actual plies/sec and pending rows.
+No Rust rebuild is needed for these changes.
+
 ### Parallel CPU teacher data generation
 
 Automatic logical-CPU budgeting is now the default. Each worker owns a

@@ -212,7 +212,7 @@ def train(a):
     trainloader=DataLoader(tr,batch_size=a.batch,shuffle=True,collate_fn=collate)
     validloader=DataLoader(va,batch_size=a.batch,shuffle=False,collate_fn=collate)
     def epoch(loader,training):
-        net.train(training);stats=np.zeros(4);count=0
+        net.train(training);stats=torch.zeros(4,device=device);count=0
         for x,legal,pi,wd in loader:
             x,legal,pi,wd=(z.to(device) for z in (x,legal,pi,wd))
             if training:opt.zero_grad(set_to_none=True)
@@ -227,8 +227,8 @@ def train(a):
                     scaler.scale(loss).backward();scaler.unscale_(opt);torch.nn.utils.clip_grad_norm_(net.parameters(),5.)
                     scaler.step(opt);scaler.update()
             n=len(x);count+=n
-            stats+=n*np.array([loss.item(),p.item(),q.item(),(masked.argmax(1)==pi.argmax(1)).float().mean().item()])
-        return dict(zip(("loss","policy","wdl","top1"),(stats/count).tolist()))
+            stats+=n*torch.stack((loss.detach(),p.detach(),q.detach(),(masked.argmax(1)==pi.argmax(1)).float().mean()))
+        return dict(zip(("loss","policy","wdl","top1"),(stats/count).cpu().tolist()))
     p=Path(a.out);p.parent.mkdir(parents=True,exist_ok=True);best=float("inf")
     print(f"device={device} training={len(tr)} validation={len(va)} groups={len(groups)}",flush=True)
     for ep in range(a.epochs):
@@ -243,7 +243,8 @@ def selfplay(a):
     if a.visits<2:raise ValueError("self-play requires >=2 visits")
     if not a.model:raise ValueError("self-play requires trained checkpoint")
     rng=random.Random(a.seed); rows=[];run=uuid.uuid4().hex;complete=0;truncated=0
-    launched=0;active=[]
+    launched=0;active=[];steps=0;started=time.monotonic();last_log=started
+    print(f"selfplay started games={a.games} parallel={a.parallel} visits={a.visits} device={a.device}",flush=True)
     with LiveViewer(getattr(a,"watch",False)) as viewer, Engine(a.engine,a.model,a.device) as engine:
         while launched<a.games or active:
             while launched<a.games and len(active)<a.parallel:
@@ -274,8 +275,11 @@ def selfplay(a):
                 pi=visits/visits.sum()
                 g["rows"].append((len(g["moves"]),row(g["id"],g["cur"],g["moves"],g["legal"],[(m["move"],p) for m,p in zip(policy,pi) if p>0],None,"selfplay")))
                 m=rng.choices([m["move"] for m in policy],pi.tolist())[0] if len(g["moves"])<a.temperature_plies else report["bestmove"]
-                g["moves"].append(m)
-            if active and len(active[0]["moves"])%10==0:print(f"selfplay launched={launched} complete={complete} truncated={truncated} rows={len(rows)}",flush=True)
+                g["moves"].append(m);steps+=1
+            now=time.monotonic()
+            if now-last_log>=5:
+                elapsed=max(.001,now-started);pending=sum(len(g["rows"]) for g in active)
+                print(f"selfplay launched={launched} complete={complete} truncated={truncated} rows={len(rows)} pending={pending} plies={steps} speed={steps/elapsed:.1f} ply/s elapsed={elapsed:.0f}s",flush=True);last_log=now
     if not rows:raise RuntimeError("no completed self-play games; increase max plies")
     save_rows(a.out,rows)
     print(f"selfplay games={complete} truncated={truncated} rows={len(rows)}",flush=True)
