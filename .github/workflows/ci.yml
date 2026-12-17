@@ -1,0 +1,53 @@
+name: CPU end-to-end
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: trainer
+      - uses: actions/checkout@v4
+        with:
+          repository: gaong5247-cmd/Janggi-zero
+          path: engine
+      - uses: actions/checkout@v4
+        with:
+          repository: fairy-stockfish/Fairy-Stockfish
+          ref: 4779441312a5ddfbee5e340ce46a6b95d23cd421
+          path: fsf
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - run: python -m pip install ./fsf
+      - run: cargo test --manifest-path engine/Cargo.toml
+      - run: cargo build --release --manifest-path engine/Cargo.toml
+      - run: make -C fsf/src -j2 build ARCH=x86-64 largeboards=yes nnue=no
+      - name: Unit and integration tests
+        working-directory: trainer
+        env:
+          JZ_TEST_ENGINE: ${{ github.workspace }}/engine/target/release/janggi-zero
+        run: python -m unittest discover -s tests -v
+      - name: Teacher data, checkpoint, and arena smoke
+        working-directory: trainer
+        run: |
+          python pipeline.py teacher --fsf ../fsf/src/stockfish --positions 16 --nodes 300 --multipv 2 --max-plies 8 --out data/smoke.jsonl
+          python pipeline.py train --data data/smoke.jsonl --out runs/smoke.pt --device cpu --channels 16 --blocks 1 --epochs 1 --batch 8
+          JZ_TEST_ENGINE=../engine/target/release/janggi-zero JZ_TEST_MODEL=runs/smoke.pt python -m unittest discover -s tests -v
+          python pipeline.py arena --engine ../engine/target/release/janggi-zero --model runs/smoke.pt --fsf ../fsf/src/stockfish --device cpu --pairs 1 --visits 4 --nodes 300 --max-plies 8 --out runs/smoke-arena.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-results
+          path: |
+            trainer/runs/smoke.pt
+            trainer/runs/smoke-arena.json

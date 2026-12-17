@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run a fresh experiment. Each generation is saved separately."""
+import argparse,sys,subprocess,json,shutil
+from pathlib import Path
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--engine",required=True);p.add_argument("--fsf",required=True);p.add_argument("--evalfile")
+    p.add_argument("--run",required=True);p.add_argument("--teacher-positions",type=int,default=20000)
+    p.add_argument("--teacher-nodes",type=int,default=2000);p.add_argument("--arena-nodes",type=int,default=2000)
+    p.add_argument("--threads",type=int,default=2);p.add_argument("--generations",type=int,default=5)
+    p.add_argument("--selfplay-games",type=int,default=64);p.add_argument("--parallel",type=int,default=16)
+    p.add_argument("--visits",type=int,default=128);p.add_argument("--pairs",type=int,default=20)
+    p.add_argument("--epochs",type=int,default=3);p.add_argument("--batch",type=int,default=128)
+    p.add_argument("--device",default="auto");p.add_argument("--seed",type=int,default=42)
+    a=p.parse_args();run=Path(a.run).resolve();run.mkdir(parents=True,exist_ok=False)
+    cli=Path(__file__).with_name("pipeline.py")
+    def invoke(*args):
+        cmd=[sys.executable,str(cli),*map(str,args)]
+        print("RUN",subprocess.list2cmdline(cmd),flush=True);subprocess.run(cmd,check=True)
+    fsf=["--fsf",a.fsf,"--threads",a.threads]+(["--evalfile",a.evalfile] if a.evalfile else [])
+    engine=["--engine",a.engine,"--visits",a.visits,"--device",a.device]
+    train=["--epochs",a.epochs,"--batch",a.batch,"--device",a.device]
+    teacher=run/"teacher.jsonl";champion=run/"champion.pt"
+    invoke("teacher",*fsf,"--nodes",a.teacher_nodes,"--positions",a.teacher_positions,"--seed",a.seed,"--out",teacher)
+    invoke("train",*train,"--data",teacher,"--seed",a.seed,"--out",champion)
+    invoke("arena",*engine,*fsf,"--model",champion,"--nodes",a.arena_nodes,"--pairs",a.pairs,"--seed",a.seed,"--out",run/"teacher_arena_000.json")
+    replay=[]
+    for g in range(1,a.generations+1):
+        folder=run/f"gen_{g:03}";folder.mkdir()
+        data=folder/"selfplay.jsonl";candidate=folder/"candidate.pt"
+        invoke("selfplay",*engine,"--model",champion,"--games",a.selfplay_games,"--parallel",a.parallel,"--seed",a.seed+g,"--out",data)
+        replay.append(data)
+        fraction=[.30,.15,.05][g-1] if g<=3 else 0.
+        invoke("train",*train,"--data",teacher,*replay[-4:],"--resume",champion,"--teacher-fraction",fraction,
+               "--seed",a.seed+g,"--out",candidate)
+        report=folder/"gate.json"
+        invoke("arena",*engine,"--model",candidate,"--opponent",champion,"--pairs",a.pairs,"--seed",a.seed+10000+g,"--out",report)
+        if json.loads(report.read_text())["promote"]:
+            shutil.copyfile(champion,folder/"previous_champion.pt")
+            tmp=run/"champion.tmp";shutil.copyfile(candidate,tmp);tmp.replace(champion)
+            print(f"GEN {g}: promoted",flush=True)
+        else:print(f"GEN {g}: rejected; retaining champion",flush=True)
+        invoke("arena",*engine,*fsf,"--model",champion,"--nodes",a.arena_nodes,"--pairs",a.pairs,"--seed",a.seed,"--out",folder/"teacher_arena.json")
+if __name__=="__main__":main()

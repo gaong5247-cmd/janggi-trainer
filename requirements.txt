@@ -1,0 +1,3 @@
+numpy>=1.26
+pyffish>=0.0.82
+torch>=2.3
