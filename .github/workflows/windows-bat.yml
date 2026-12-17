@@ -6,6 +6,9 @@ on:
       - "windows_launcher.py"
       - "requirements.txt"
       - "tests/test_windows_launcher.py"
+      - "tests/test_teacher_recovery.py"
+      - "pipeline.py"
+      - "run_cycle.py"
       - ".github/workflows/windows-bat.yml"
   pull_request:
     paths:
@@ -13,6 +16,9 @@ on:
       - "windows_launcher.py"
       - "requirements.txt"
       - "tests/test_windows_launcher.py"
+      - "tests/test_teacher_recovery.py"
+      - "pipeline.py"
+      - "run_cycle.py"
       - ".github/workflows/windows-bat.yml"
   workflow_dispatch:
 permissions:

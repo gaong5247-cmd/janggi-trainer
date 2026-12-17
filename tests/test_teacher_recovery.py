@@ -7,7 +7,9 @@ from common import START,load_rows
 from clients import Teacher
 try:
     import pyffish
+    HAS_RULES=True
 except ImportError:
+    HAS_RULES=False
     # Permit local control-flow tests without native dependencies.
     stub=types.ModuleType("rules");stub.inspect=None;stub.random_opening=None
     with patch.dict(sys.modules,{"rules":stub}):import pipeline
@@ -25,6 +27,16 @@ class FakeTeacher:
     def analyse_single(self,*_):
         self.retry+=1
         return "a1a2",[GOOD] if self.game==3 else []
+
+def fake_parallel_init(a,stop):
+    # Runs in real spawned subprocesses, including Windows. Fake only the
+    # board and UCI engine; the actual worker scheduler and file writer run.
+    pipeline._STOP=stop
+    pipeline._FSF=FakeTeacher()
+    pipeline.start_fen=lambda rng:START
+    pipeline.random_opening=lambda fen,rng,n:[]
+    pipeline.inspect=lambda fen,moves:(START,["a1a2"],None)
+    pipeline._FSF.analyse=lambda *args:("a1a2",[GOOD])
 
 class Recovery(unittest.TestCase):
     def args(self,out,positions=2,resume=False):
@@ -55,6 +67,22 @@ class Recovery(unittest.TestCase):
             with patch.object(pipeline,"Teacher",return_value=fake),patch.object(pipeline,"start_fen",return_value=START),patch.object(pipeline,"random_opening",return_value=[]),patch.object(pipeline,"inspect",return_value=(START,[],0.)):
                 with self.assertRaisesRegex(RuntimeError,"too many consecutive"):pipeline.teacher_data(self.args(out))
                 self.assertEqual(fake.game,3)
+    def test_worker_budget(self):
+        self.assertEqual(pipeline.teacher_workers(0,1,100,cpus=16),(16,16))
+        self.assertEqual(pipeline.teacher_workers(0,2,100,cpus=16),(8,16))
+        self.assertEqual(pipeline.teacher_workers(4,1,100,cpus=16),(4,16))
+        self.assertEqual(pipeline.teacher_workers(0,1,2,cpus=16),(2,16))
+    @unittest.skipUnless(HAS_RULES,"spawn test requires pyffish installed")
+    def test_parallel_spawn_exact_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"parallel.jsonl"
+            a=self.args(out,positions=9);a.workers=2;a.threads=1
+            with patch.object(pipeline,"init_teacher_worker",fake_parallel_init):
+                pipeline.teacher_data(a)
+            rows=list(load_rows([out]))
+            self.assertEqual(len(rows),9)
+            self.assertEqual(len(set(r["game"] for r in rows)),9)
+            for r in rows:pipeline.validate_row(r)
     def test_exact_pv_uses_consistent_depth(self):
         t=object.__new__(Teacher);t.timeout=1
         t.send=lambda _:None

@@ -20,7 +20,7 @@ JZ_SOURCE = "https://github.com/gaong5247-cmd/Janggi-zero.git"
 DEFAULTS = {
     "fsf": "engines/fairy-stockfish.exe", "engine": "../Janggi-zero/target/release/janggi-zero.exe",
     "evalfile": "", "device": "auto", "teacher_positions": 20000, "teacher_nodes": 2000,
-    "threads": 2, "multipv": 8, "epochs": 3, "batch": 128, "visits": 128,
+    "threads": 2, "teacher_workers": 0, "teacher_threads": 1, "teacher_hash_mb": 32, "multipv": 8, "epochs": 3, "batch": 128, "visits": 128,
     "games": 64, "parallel": 16, "pairs": 20, "generations": 5,
     "teacher_fraction": 0.30, "teacher_data": "data/teacher.jsonl",
     "selfplay_data": "data/selfplay.jsonl", "champion": "runs/champion.pt",
@@ -216,7 +216,7 @@ def arguments(config, command):
     pipeline=ROOT/"pipeline.py"
     data=path(c["teacher_data"]);own=path(c["selfplay_data"])
     champion=path(c["champion"]);candidate=path(c["candidate"])
-    if command=="teacher": return [pipeline,"teacher",*teacher,"--positions",c["teacher_positions"],"--nodes",c["teacher_nodes"],"--multipv",c["multipv"],"--out",data]
+    if command=="teacher": return [pipeline,"teacher",*teacher,"--threads",c["teacher_threads"],"--workers",c["teacher_workers"],"--hash-mb",c["teacher_hash_mb"],"--positions",c["teacher_positions"],"--nodes",c["teacher_nodes"],"--multipv",c["multipv"],"--out",data]
     if command=="train": return [pipeline,"train",*train,"--data",data,"--out",champion]
     if command=="selfplay": return [pipeline,"selfplay",*engine,"--model",champion,"--games",c["games"],"--parallel",c["parallel"],"--out",own]
     if command=="train_next": return [pipeline,"train",*train,"--data",data,own,"--resume",champion,"--teacher-fraction",c["teacher_fraction"],"--out",candidate]
@@ -224,7 +224,7 @@ def arguments(config, command):
     if command=="gate": return [pipeline,"arena",*engine,"--model",candidate,"--opponent",champion,"--pairs",c["pairs"],"--out",ROOT/"runs"/"gate.json"]
     if command=="cycle":
         stamp=datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        return [ROOT/"run_cycle.py",*engine,*teacher,"--run",ROOT/"runs"/stamp,"--teacher-positions",c["teacher_positions"],"--teacher-nodes",c["teacher_nodes"],"--teacher-multipv",c["multipv"],"--arena-nodes",c["teacher_nodes"],"--generations",c["generations"],"--selfplay-games",c["games"],"--parallel",c["parallel"],"--pairs",c["pairs"],"--epochs",c["epochs"],"--batch",c["batch"]]
+        return [ROOT/"run_cycle.py",*engine,*teacher,"--run",ROOT/"runs"/stamp,"--teacher-positions",c["teacher_positions"],"--teacher-nodes",c["teacher_nodes"],"--teacher-multipv",c["multipv"],"--teacher-workers",c["teacher_workers"],"--teacher-threads",c["teacher_threads"],"--teacher-hash-mb",c["teacher_hash_mb"],"--arena-nodes",c["teacher_nodes"],"--generations",c["generations"],"--selfplay-games",c["games"],"--parallel",c["parallel"],"--pairs",c["pairs"],"--epochs",c["epochs"],"--batch",c["batch"]]
     raise ValueError(command)
 
 def launch(command,args):

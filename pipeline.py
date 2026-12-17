@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Teacher -> supervised checkpoint -> paired arena -> independent self-play."""
-import argparse,json,random,math,os,hashlib,shutil,uuid
+import argparse,json,random,math,os,hashlib,shutil,uuid,time,multiprocessing,traceback
+from concurrent.futures import ProcessPoolExecutor, FIRST_COMPLETED, wait
+from multiprocessing.util import Finalize
 from pathlib import Path
 import numpy as np
 from common import *
@@ -12,71 +14,136 @@ def row(game,current,moves,legal,policy,target,source):
                 legal=[index(m) for m in legal],policy=[[index(m),float(p)] for m,p in policy],
                 wdl=target,source=source)
 
-def teacher_data(a):
-    # Teacher labels are valid independently of the final game result. Checkpoint
-    # at game boundaries so a terminal opening or interrupted search cannot lose
-    # previous games. Atomic replacement keeps the previous snapshot readable.
-    out=Path(a.out)
-    resume=getattr(a,"resume_data",False)
+def cpu_count():
+    if hasattr(os,"process_cpu_count"):
+        n=os.process_cpu_count()
+        if n:return n
+    if hasattr(os,"sched_getaffinity"):return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+def teacher_workers(requested,threads,remaining,cpus=None):
+    available=cpu_count() if cpus is None else cpus
+    workers=requested or max(1,available//threads)
+    # Windows ProcessPoolExecutor has a 61-process platform limit.
+    if os.name=="nt":workers=min(workers,61)
+    return max(1,min(workers,remaining)),available
+
+def play_teacher_game(fsf,a,rng,game_id,rows,limit,stop=None):
+    fsf.newgame();fen=start_fen(rng);moves=random_opening(fen,rng,rng.randrange(0,7))
+    missing=0;reason="ply limit"
+    for _ in range(a.max_plies):
+        if stop is not None and stop.is_set():reason="cancelled";break
+        current,legal,end=inspect(fen,moves)
+        if end is not None:reason="terminal position";break
+        best,pvs=fsf.analyse(fen,moves,a.nodes)
+        if best not in legal:raise RuntimeError(f"FSF/pyffish rules mismatch: {best} not in {legal}")
+        bymove={p["move"]:p for p in pvs if p["move"] in legal}
+        if best not in bymove:
+            retry_best,retry_pvs=fsf.analyse_single(fen,moves,max(2000,a.nodes*4))
+            if retry_best not in legal:raise RuntimeError(f"FSF/pyffish rules mismatch on retry: {retry_best} not in {legal}")
+            retry_map={p["move"]:p for p in retry_pvs if p["move"] in legal}
+            if retry_best in retry_map:best,bymove=retry_best,retry_map
+            else:missing+=1;moves.append(best);continue
+        def quality(p):
+            return p["score"] if p["kind"]=="cp" else (1 if p["score"]>0 else -1)*(10000-min(1000,abs(p["score"])))
+        candidates=list(bymove.values())
+        probs=stable_softmax([quality(p) for p in candidates],a.temperature)
+        score=bymove[best]
+        rows.append(row(game_id,current,moves,legal,[(p["move"],q) for p,q in zip(candidates,probs)],wdl(score["score"],score["kind"]=="mate"),"fsf"))
+        if len(rows)>=limit:reason="target reached";break
+        moves.append(rng.choices([p["move"] for p in candidates],probs)[0] if rng.random()<.20 else best)
+    return missing,reason
+
+_FSF=None
+_STOP=None
+def init_teacher_worker(a,stop):
+    # One long-lived process-local FSF instance and pyffish rule state.
+    global _FSF,_STOP
+    _STOP=stop
+    _FSF=Teacher(a.fsf,a.threads,a.multipv,a.hash_mb,a.evalfile)
+    Finalize(None,_FSF.close,exitpriority=10)
+
+def teacher_game_task(a,seed,game_id,limit):
     rows=[]
+    try:
+        missing,reason=play_teacher_game(_FSF,a,random.Random(seed),game_id,rows,limit,_STOP)
+        return rows,missing,reason,None
+    except Exception:
+        return rows,0,"error",traceback.format_exc()
+
+def teacher_data(a):
+    out=Path(a.out);resume=getattr(a,"resume_data",False);rows=[]
     if resume and out.exists():
         rows=[validate_row(r) for r in load_rows([out])]
-        if any(r["source"]!="fsf" for r in rows):
-            raise ValueError("resume-data requires an FSF teacher dataset")
-        if len(rows)>a.positions:
-            raise ValueError("existing dataset exceeds requested position count")
+        if any(r["source"]!="fsf" for r in rows):raise ValueError("resume-data requires an FSF teacher dataset")
+        if len(rows)>a.positions:raise ValueError("existing dataset exceeds requested position count")
         print(f"resuming {len(rows)}/{a.positions} teacher rows",flush=True)
     if len(rows)==a.positions:
         print(f"teacher target already reached: {out}",flush=True);return
-    rng=random.Random(a.seed+len(rows));game_no=0;run=uuid.uuid4().hex
-    empty_streak=0;last_saved=len(rows)
-    max_empty=getattr(a,"max_empty_games",12)
+    initial=len(rows);rng=random.Random(a.seed+initial);run=uuid.uuid4().hex
+    max_empty=getattr(a,"max_empty_games",12);empty_streak=0;last_saved=initial
+    workers,available=teacher_workers(getattr(a,"workers",1),a.threads,a.positions-initial)
+    print(f"teacher CPU workers={workers}, FSF threads/worker={a.threads}, logical CPUs={available}, configured search threads={workers*a.threads}, hash/worker={a.hash_mb} MiB",flush=True)
+    if workers*a.threads>available:print("warning: requested search threads exceed available logical CPUs",flush=True)
+    started=time.monotonic()
+    def record(game,delta,missing,reason):
+        nonlocal empty_streak,last_saved
+        if delta==0:
+            empty_streak+=1
+            print(f"teacher game={game} skipped (no exact PV; {reason}; missing={missing}; consecutive={empty_streak}/{max_empty}) positions={len(rows)}/{a.positions}",flush=True)
+            if empty_streak>=max_empty:raise RuntimeError("too many consecutive empty teacher games; check FSF compatibility, node budget and MultiPV")
+        else:
+            empty_streak=0;save_rows(out,rows);last_saved=len(rows)
+            speed=(len(rows)-initial)/max(.001,time.monotonic()-started)
+            print(f"teacher game={game} positions={len(rows)}/{a.positions} (+{delta}, checkpoint saved, {speed:.1f} pos/s, missing={missing})",flush=True)
     try:
-        with Teacher(a.fsf,a.threads,a.multipv,a.hash_mb,a.evalfile) as fsf:
-            while len(rows)<a.positions:
-                game_no+=1;fsf.newgame()
-                fen=start_fen(rng);moves=random_opening(fen,rng,rng.randrange(0,7))
-                before=len(rows);missing=0;reason="ply limit"
-                for _ in range(a.max_plies):
-                    current,legal,end=inspect(fen,moves)
-                    if end is not None:reason="terminal position";break
-                    best,pvs=fsf.analyse(fen,moves,a.nodes)
-                    if best not in legal:
-                        raise RuntimeError(f"FSF/pyffish rules mismatch: {best} not in {legal}")
-                    bymove={p["move"]:p for p in pvs if p["move"] in legal}
-                    if best not in bymove:
-                        # Low node budget + MultiPV can end before an exact PV.
-                        # Retry the same position once at higher budget, single PV.
-                        retry_best,retry_pvs=fsf.analyse_single(fen,moves,max(2000,a.nodes*4))
-                        if retry_best not in legal:
-                            raise RuntimeError(f"FSF/pyffish rules mismatch on retry: {retry_best} not in {legal}")
-                        retry_map={p["move"]:p for p in retry_pvs if p["move"] in legal}
-                        if retry_best in retry_map:
-                            best,bymove=retry_best,retry_map
-                        else:
-                            missing+=1;moves.append(best);continue
-                    def quality(p):
-                        return p["score"] if p["kind"]=="cp" else (1 if p["score"]>0 else -1)*(10000-min(1000,abs(p["score"])))
-                    candidates=list(bymove.values())
-                    probs=stable_softmax([quality(p) for p in candidates],a.temperature)
-                    score=bymove[best]
-                    rows.append(row(f"{run}:{game_no}",current,moves,legal,[(p["move"],q) for p,q in zip(candidates,probs)],wdl(score["score"],score["kind"]=="mate"),"fsf"))
-                    if len(rows)>=a.positions:break
-                    moves.append(rng.choices([p["move"] for p in candidates],probs)[0] if rng.random()<.20 else best)
-                if len(rows)==before:
-                    empty_streak+=1
-                    print(f"teacher game={game_no} skipped (no exact PV; {reason}; missing={missing}; consecutive={empty_streak}/{max_empty}) positions={len(rows)}/{a.positions}",flush=True)
-                    if empty_streak>=max_empty:
-                        raise RuntimeError("too many consecutive empty teacher games; check FSF compatibility, node budget and MultiPV")
-                    continue
-                empty_streak=0
-                save_rows(out,rows);last_saved=len(rows)
-                print(f"teacher game={game_no} positions={len(rows)}/{a.positions} (+{len(rows)-before}, checkpoint saved, missing={missing})",flush=True)
+        if workers==1:
+            with Teacher(a.fsf,a.threads,a.multipv,a.hash_mb,a.evalfile) as fsf:
+                game=0
+                while len(rows)<a.positions:
+                    game+=1;before=len(rows)
+                    missing,reason=play_teacher_game(fsf,a,rng,f"{run}:{game}",rows,a.positions)
+                    record(game,len(rows)-before,missing,reason)
+        else:
+            # Spawn everywhere: matches Windows and avoids inheriting native
+            # pyffish threads/state. Only the parent owns the output file.
+            ctx=multiprocessing.get_context("spawn");stop=ctx.Event()
+            game=0;pending={}
+            worker_args=argparse.Namespace(**{k:v for k,v in vars(a).items() if k!="func"})
+            # Avoid a BLAS thread pool in every Python worker. FSF manages its
+            # own explicitly configured search threads independently.
+            env_keys=("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS")
+            old_env={k:os.environ.get(k) for k in env_keys}
+            os.environ.update({k:"1" for k in env_keys})
+            pool=None
+            def submit():
+                nonlocal game
+                game+=1
+                future=pool.submit(teacher_game_task,worker_args,rng.getrandbits(64),f"{run}:{game}",min(a.max_plies,a.positions-len(rows)))
+                pending[future]=game
+            try:
+                pool=ProcessPoolExecutor(max_workers=workers,mp_context=ctx,initializer=init_teacher_worker,initargs=(worker_args,stop))
+                for _ in range(workers):submit()
+                while pending and len(rows)<a.positions:
+                    done,_=wait(pending,return_when=FIRST_COMPLETED)
+                    for f in sorted(done,key=lambda x:pending[x]):
+                        n=pending.pop(f);new,missing,reason,error=f.result()
+                        if len(rows)>=a.positions:break
+                        new=new[:a.positions-len(rows)];rows.extend(new)
+                        record(n,len(new),missing,reason)
+                        if error:raise RuntimeError(f"teacher worker game {n} failed:\n{error}")
+                        if len(rows)<a.positions:submit()
+            finally:
+                stop.set()
+                try:
+                    if pool is not None:pool.shutdown(wait=True,cancel_futures=True)
+                finally:
+                    for k,v in old_env.items():
+                        if v is None:os.environ.pop(k,None)
+                        else:os.environ[k]=v
     finally:
-        # A failing search or Ctrl+C can happen midway through a good game.
         if len(rows)>last_saved:
-            save_rows(out,rows)
-            print(f"preserved {len(rows)} teacher rows in {out}",flush=True)
+            save_rows(out,rows);print(f"preserved {len(rows)} teacher rows in {out}",flush=True)
     print(f"saved {len(rows)} teacher rows to {out}",flush=True)
 
 def validate_row(r):
@@ -232,7 +299,7 @@ def main():
         q.add_argument("--fsf");q.add_argument("--threads",type=int,default=1);q.add_argument("--hash-mb",type=int,default=64);q.add_argument("--evalfile");q.add_argument("--nodes",type=int,default=2000)
     def engine(q):
         q.add_argument("--engine",required=True);q.add_argument("--model",required=True);q.add_argument("--device",default="auto");q.add_argument("--visits",type=int,default=128);q.add_argument("--max-plies",type=int,default=320)
-    q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.add_argument("--resume-data",action="store_true",help="continue from an existing teacher JSONL to the total --positions target");q.add_argument("--max-empty-games",type=int,default=12);q.set_defaults(func=teacher_data)
+    q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.add_argument("--workers",type=int,default=0,help="parallel FSF games; 0 = automatic logical CPU budget");q.add_argument("--resume-data",action="store_true",help="continue from an existing teacher JSONL to the total --positions target");q.add_argument("--max-empty-games",type=int,default=12);q.set_defaults(func=teacher_data)
     q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.set_defaults(func=train)
     q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--out",required=True);q.set_defaults(func=selfplay)
     q=sub.add_parser("arena");base(q);engine(q);fsf(q);q.add_argument("--opponent");q.add_argument("--opponent-visits",type=int);q.add_argument("--pairs",type=int,default=20);q.add_argument("--opening-plies",type=int,default=4);q.add_argument("--out");q.set_defaults(func=arena)
@@ -241,6 +308,7 @@ def main():
         if hasattr(a,k) and getattr(a,k)<=0 and k!="seed":p.error(f"--{k.replace('_','-')} must be positive")
     if getattr(a,"teacher_fraction",None) is not None and not 0<=a.teacher_fraction<1:p.error("teacher fraction must be in [0,1)")
     if a.command=="teacher" and not a.fsf:p.error("--fsf required")
+    if a.command=="teacher" and a.workers<0:p.error("--workers must be >= 0 (0 = auto)")
     if a.command=="arena" and bool(a.fsf)==bool(a.opponent):p.error("choose exactly one of --fsf and --opponent")
     if a.command=="selfplay" and not 1<=a.parallel<=512:p.error("parallel must be in [1,512]")
     a.func(a)

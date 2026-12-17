@@ -70,6 +70,27 @@ train_next.bat
 gate.bat
 ```
 
+### Parallel CPU teacher data generation
+
+Automatic logical-CPU budgeting is now the default. Each worker owns a
+persistent FSF executable and private rule state, playing independent games.
+The default is one FSF search thread per worker with 32 MiB hash per worker
+for BAT/cycle runs. The parent alone creates atomic dataset checkpoints and
+reports positions per second. CPU utilization varies with search, process
+startup and checkpoint I/O; changing worker count changes game completion
+order. For machines with unusual CPU affinity/group layouts, specify a budget.
+
+```bat
+teacher.bat --workers 0 --threads 1 --positions 20000
+run_all.bat --teacher-workers 0 --teacher-threads 1
+```
+
+Set `--workers 8` (cycle: `--teacher-workers 8`) to use fewer processes.
+`--teacher-hash-mb` sets the hash per worker for the cycle; with many workers
+reduce it if RAM usage is high. The separate arena thread setting remains
+`--threads` on run_all.bat. Windows limits the pool to 61 processes.
+GPU training and neural self-play still use the existing batch settings.
+
 ### Restarting an interrupted teacher run
 
 Teacher data are now saved atomically after each productive game and on
