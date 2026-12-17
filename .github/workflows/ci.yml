@@ -45,6 +45,12 @@ jobs:
           python pipeline.py train --data data/smoke.jsonl --out runs/smoke.pt --device cpu --channels 16 --blocks 1 --epochs 1 --batch 8
           JZ_TEST_ENGINE=../engine/target/release/janggi-zero JZ_TEST_MODEL=runs/smoke.pt python -m unittest discover -s tests -v
           python pipeline.py arena --engine ../engine/target/release/janggi-zero --model runs/smoke.pt --fsf ../fsf/src/stockfish --device cpu --pairs 1 --visits 4 --nodes 300 --max-plies 8 --out runs/smoke-arena.json
+      - name: Teacher stress and resume regression
+        working-directory: trainer
+        run: |
+          python pipeline.py teacher --fsf ../fsf/src/stockfish --positions 1800 --nodes 2000 --threads 2 --multipv 8 --seed 42 --out data/recovery.jsonl
+          python pipeline.py teacher --fsf ../fsf/src/stockfish --positions 1820 --nodes 2000 --threads 2 --multipv 8 --seed 42 --out data/recovery.jsonl --resume-data
+          python -c "from common import load_rows; assert len(list(load_rows(['data/recovery.jsonl']))) == 1820"
       - uses: actions/upload-artifact@v4
         with:
           name: smoke-results

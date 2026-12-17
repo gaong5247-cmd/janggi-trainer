@@ -1,0 +1,69 @@
+import contextlib, io, sys, tempfile, types, unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from common import START,load_rows
+from clients import Teacher
+try:
+    import pyffish
+except ImportError:
+    # Permit local control-flow tests without native dependencies.
+    stub=types.ModuleType("rules");stub.inspect=None;stub.random_opening=None
+    with patch.dict(sys.modules,{"rules":stub}):import pipeline
+else:
+    import pipeline
+
+GOOD={"move":"a1a2","kind":"cp","score":10,"depth":2}
+class FakeTeacher:
+    def __init__(self,*_):self.game=0;self.retry=0
+    def __enter__(self):return self
+    def __exit__(self,*_):pass
+    def newgame(self):self.game+=1
+    def analyse(self,*_):
+        return "a1a2",[] if self.game in (2,3) else [GOOD]
+    def analyse_single(self,*_):
+        self.retry+=1
+        return "a1a2",[GOOD] if self.game==3 else []
+
+class Recovery(unittest.TestCase):
+    def args(self,out,positions=2,resume=False):
+        return SimpleNamespace(out=out,positions=positions,resume_data=resume,seed=42,fsf="fake",threads=2,multipv=8,hash_mb=64,evalfile=None,nodes=2000,temperature=100,max_plies=1,max_empty_games=3)
+    def test_skip_and_retry_then_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"teacher.jsonl";fake=FakeTeacher()
+            def inspect(fen,moves):return START,["a1a2"],0. if fake.game==2 else None
+            with patch.object(pipeline,"Teacher",return_value=fake),patch.object(pipeline,"start_fen",return_value=START),patch.object(pipeline,"random_opening",return_value=[]),patch.object(pipeline,"inspect",side_effect=inspect):
+                pipeline.teacher_data(self.args(out))
+                self.assertEqual(fake.game,3)
+                self.assertEqual(fake.retry,1)
+                old=list(load_rows([out]));self.assertEqual(len(old),2)
+                pipeline.teacher_data(self.args(out,3,True))
+                new=list(load_rows([out]));self.assertEqual(new[:2],old);self.assertEqual(len(new),3)
+    def test_checkpoint_survives_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"teacher.jsonl";fake=FakeTeacher()
+            def inspect(fen,moves):
+                if fake.game==2:raise RuntimeError("simulated crash")
+                return START,["a1a2"],None
+            with patch.object(pipeline,"Teacher",return_value=fake),patch.object(pipeline,"start_fen",return_value=START),patch.object(pipeline,"random_opening",return_value=[]),patch.object(pipeline,"inspect",side_effect=inspect):
+                with self.assertRaisesRegex(RuntimeError,"simulated crash"):pipeline.teacher_data(self.args(out,3))
+                self.assertEqual(len(list(load_rows([out]))),1)
+    def test_empty_guard(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"teacher.jsonl";fake=FakeTeacher()
+            with patch.object(pipeline,"Teacher",return_value=fake),patch.object(pipeline,"start_fen",return_value=START),patch.object(pipeline,"random_opening",return_value=[]),patch.object(pipeline,"inspect",return_value=(START,[],0.)):
+                with self.assertRaisesRegex(RuntimeError,"too many consecutive"):pipeline.teacher_data(self.args(out))
+                self.assertEqual(fake.game,3)
+    def test_exact_pv_uses_consistent_depth(self):
+        t=object.__new__(Teacher);t.timeout=1
+        t.send=lambda _:None
+        lines=iter(["info depth 2 multipv 1 score cp 30 pv a1a2","info depth 2 multipv 2 score cp 20 pv b1b2",
+                    "info depth 3 multipv 1 score cp 40 lowerbound pv a1a2","info depth 3 multipv 2 score cp 29 pv b1b2",
+                    "bestmove a1a2"])
+        t.recv=lambda _:next(lines)
+        best,pvs=t.analyse(START,[],2000)
+        self.assertEqual(best,"a1a2")
+        self.assertEqual({x["depth"] for x in pvs},{2})
+        self.assertEqual(len(pvs),2)
+if __name__=="__main__":unittest.main()

@@ -70,6 +70,25 @@ train_next.bat
 gate.bat
 ```
 
+### Restarting an interrupted teacher run
+
+Teacher data are now saved atomically after each productive game and on
+interruption. A game with no exact PV is skipped; missing PVs are retried
+with higher node budget and MultiPV 1. After 12 consecutive empty games
+(the default), generation stops with diagnostics instead of looping forever.
+The original rules mismatch checks remain strict.
+
+Continue a manual teacher dataset to a total target:
+```bat
+teacher.bat --positions 20000 --resume-data
+```
+Continue an automated run interrupted **before the initial model is saved**:
+```bat
+run_all.bat --run "runs/20261217-201955-890769" --resume-teacher
+```
+If an older version never saved its teacher file, generation starts from
+zero in that same run directory. This is not a post-training cycle resume.
+
 For the completely automatic loop: `run_all.bat`. All CLI options can be
 appended to the stage BATs, for example `run_all.bat --parallel 8 --generations 3`.
 Stage outputs are protected from accidental replacement; set a different

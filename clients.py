@@ -37,6 +37,7 @@ class Process:
 class Teacher(Process):
     def __init__(self,exe,threads=1,multipv=8,hash_mb=64,evalfile=None):
         super().__init__([str(exe)])
+        self.multipv=multipv
         try:
             self.send("uci");self.until(lambda l:l=="uciok")
             for name,val in (("UCI_Variant",VARIANT),("Threads",threads),("Hash",hash_mb),("MultiPV",multipv)):
@@ -46,24 +47,39 @@ class Teacher(Process):
         except BaseException:self.close();raise
     def newgame(self):
         self.send("ucinewgame");self.send("isready");self.until(lambda l:l=="readyok")
+    def analyse_single(self,fen,moves,nodes):
+        if self.multipv==1:return self.analyse(fen,moves,nodes)
+        self.send("setoption name MultiPV value 1")
+        self.send("isready");self.until(lambda l:l=="readyok")
+        try:return self.analyse(fen,moves,nodes)
+        finally:
+            # Do not rebuild or clear the engine; only restore its search option.
+            self.send(f"setoption name MultiPV value {self.multipv}")
+            self.send("isready");self.until(lambda l:l=="readyok")
     def analyse(self,fen,moves,nodes):
         self.send("position fen "+fen+(" moves "+" ".join(moves) if moves else ""))
         self.send(f"go nodes {int(nodes)}")
-        bypv={};deadline=time.monotonic()+self.timeout
+        bydepth={};deadline=time.monotonic()+self.timeout
         while True:
             left=deadline-time.monotonic()
             if left<=0:raise TimeoutError("FSF search deadline")
             l=self.recv(left);v=l.split()
             if v[:1]==["bestmove"]:
                 if len(v)<2 or v[1] in ("0000","(none)"):return None,[]
-                return v[1],list(bypv.values())
+                best=v[1]
+                # Use one depth consistently, preferring the latest exact group
+                # that actually contains the engine's final best move.
+                for depth in sorted(bydepth,reverse=True):
+                    group=list(bydepth[depth].values())
+                    if any(p["move"]==best for p in group):return best,group
+                return best,[]
             if v[:1]!=["info"] or any(x in v for x in ("lowerbound","upperbound")):continue
             try:
                 d=int(v[v.index("depth")+1]);n=int(v[v.index("multipv")+1]) if "multipv" in v else 1
                 score=v.index("score");kind=v[score+1];val=int(v[score+2]);move=v[v.index("pv")+1]
                 if kind not in ("cp","mate"):continue
             except (ValueError,IndexError):continue
-            if n not in bypv or d>=bypv[n]["depth"]:bypv[n]=dict(move=move,kind=kind,score=val,depth=d)
+            bydepth.setdefault(d,{})[n]=dict(move=move,kind=kind,score=val,depth=d)
 
 class Engine(Process):
     def __init__(self,exe,model,device="auto"):

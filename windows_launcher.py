@@ -224,7 +224,7 @@ def arguments(config, command):
     if command=="gate": return [pipeline,"arena",*engine,"--model",candidate,"--opponent",champion,"--pairs",c["pairs"],"--out",ROOT/"runs"/"gate.json"]
     if command=="cycle":
         stamp=datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        return [ROOT/"run_cycle.py",*engine,*teacher,"--run",ROOT/"runs"/stamp,"--teacher-positions",c["teacher_positions"],"--teacher-nodes",c["teacher_nodes"],"--arena-nodes",c["teacher_nodes"],"--generations",c["generations"],"--selfplay-games",c["games"],"--parallel",c["parallel"],"--pairs",c["pairs"],"--epochs",c["epochs"],"--batch",c["batch"]]
+        return [ROOT/"run_cycle.py",*engine,*teacher,"--run",ROOT/"runs"/stamp,"--teacher-positions",c["teacher_positions"],"--teacher-nodes",c["teacher_nodes"],"--teacher-multipv",c["multipv"],"--arena-nodes",c["teacher_nodes"],"--generations",c["generations"],"--selfplay-games",c["games"],"--parallel",c["parallel"],"--pairs",c["pairs"],"--epochs",c["epochs"],"--batch",c["batch"]]
     raise ValueError(command)
 
 def launch(command,args):
@@ -246,7 +246,7 @@ def launch(command,args):
         f=last(flag)
         if f is not None and not path(f).is_file():raise RuntimeError(f"Missing {flag}: {path(f)}")
     f=last("--out")
-    if f is not None and path(f).exists() and not overwrite:
+    if f is not None and path(f).exists() and not overwrite and not (command=="teacher" and "--resume-data" in argv):
         raise RuntimeError(f"Output already exists: {path(f)}. Use a new --out path or --overwrite.")
     run([PYTHON,*argv])
 

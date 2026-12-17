@@ -13,33 +13,71 @@ def row(game,current,moves,legal,policy,target,source):
                 wdl=target,source=source)
 
 def teacher_data(a):
-    rng=random.Random(a.seed); rows=[];game_no=0;run=uuid.uuid4().hex
-    with Teacher(a.fsf,a.threads,a.multipv,a.hash_mb,a.evalfile) as fsf:
-        while len(rows)<a.positions:
-            game_no+=1;fsf.newgame();fen=start_fen(rng);moves=random_opening(fen,rng,rng.randrange(0,7))
-            before=len(rows)
-            for _ in range(a.max_plies):
-                current,legal,end=inspect(fen,moves)
-                if end is not None:break
-                best,pvs=fsf.analyse(fen,moves,a.nodes)
-                if best not in legal:raise RuntimeError(f"FSF/pyffish rules mismatch: {best} not in {legal}")
-                # Require a scored exact best move; skip incomplete or bound-only PVs.
-                bymove={p["move"]:p for p in pvs if p["move"] in legal}
-                if best not in bymove:
-                    moves.append(best);continue
-                def quality(p):
-                    return p["score"] if p["kind"]=="cp" else (1 if p["score"]>0 else -1)*(10000-min(1000,abs(p["score"])))
-                candidates=list(bymove.values())
-                probs=stable_softmax([quality(p) for p in candidates],a.temperature)
-                score=bymove[best]
-                rows.append(row(f"{run}:{game_no}",current,moves,legal,[(p["move"],q) for p,q in zip(candidates,probs)],wdl(score["score"],score["kind"]=="mate"),"fsf"))
-                if len(rows)>=a.positions:break
-                # Mostly teacher's best move, with occasional diverse continuation.
-                moves.append(rng.choices([p["move"] for p in candidates],probs)[0] if rng.random()<.20 else best)
-            if len(rows)==before:raise RuntimeError("teacher produced no exact PV samples")
-            print(f"teacher game={game_no} positions={len(rows)}/{a.positions}",flush=True)
-    save_rows(a.out,rows)
-    print(f"saved {len(rows)} teacher rows to {a.out}",flush=True)
+    # Teacher labels are valid independently of the final game result. Checkpoint
+    # at game boundaries so a terminal opening or interrupted search cannot lose
+    # previous games. Atomic replacement keeps the previous snapshot readable.
+    out=Path(a.out)
+    resume=getattr(a,"resume_data",False)
+    rows=[]
+    if resume and out.exists():
+        rows=[validate_row(r) for r in load_rows([out])]
+        if any(r["source"]!="fsf" for r in rows):
+            raise ValueError("resume-data requires an FSF teacher dataset")
+        if len(rows)>a.positions:
+            raise ValueError("existing dataset exceeds requested position count")
+        print(f"resuming {len(rows)}/{a.positions} teacher rows",flush=True)
+    if len(rows)==a.positions:
+        print(f"teacher target already reached: {out}",flush=True);return
+    rng=random.Random(a.seed+len(rows));game_no=0;run=uuid.uuid4().hex
+    empty_streak=0;last_saved=len(rows)
+    max_empty=getattr(a,"max_empty_games",12)
+    try:
+        with Teacher(a.fsf,a.threads,a.multipv,a.hash_mb,a.evalfile) as fsf:
+            while len(rows)<a.positions:
+                game_no+=1;fsf.newgame()
+                fen=start_fen(rng);moves=random_opening(fen,rng,rng.randrange(0,7))
+                before=len(rows);missing=0;reason="ply limit"
+                for _ in range(a.max_plies):
+                    current,legal,end=inspect(fen,moves)
+                    if end is not None:reason="terminal position";break
+                    best,pvs=fsf.analyse(fen,moves,a.nodes)
+                    if best not in legal:
+                        raise RuntimeError(f"FSF/pyffish rules mismatch: {best} not in {legal}")
+                    bymove={p["move"]:p for p in pvs if p["move"] in legal}
+                    if best not in bymove:
+                        # Low node budget + MultiPV can end before an exact PV.
+                        # Retry the same position once at higher budget, single PV.
+                        retry_best,retry_pvs=fsf.analyse_single(fen,moves,max(2000,a.nodes*4))
+                        if retry_best not in legal:
+                            raise RuntimeError(f"FSF/pyffish rules mismatch on retry: {retry_best} not in {legal}")
+                        retry_map={p["move"]:p for p in retry_pvs if p["move"] in legal}
+                        if retry_best in retry_map:
+                            best,bymove=retry_best,retry_map
+                        else:
+                            missing+=1;moves.append(best);continue
+                    def quality(p):
+                        return p["score"] if p["kind"]=="cp" else (1 if p["score"]>0 else -1)*(10000-min(1000,abs(p["score"])))
+                    candidates=list(bymove.values())
+                    probs=stable_softmax([quality(p) for p in candidates],a.temperature)
+                    score=bymove[best]
+                    rows.append(row(f"{run}:{game_no}",current,moves,legal,[(p["move"],q) for p,q in zip(candidates,probs)],wdl(score["score"],score["kind"]=="mate"),"fsf"))
+                    if len(rows)>=a.positions:break
+                    moves.append(rng.choices([p["move"] for p in candidates],probs)[0] if rng.random()<.20 else best)
+                if len(rows)==before:
+                    empty_streak+=1
+                    print(f"teacher game={game_no} skipped (no exact PV; {reason}; missing={missing}; consecutive={empty_streak}/{max_empty}) positions={len(rows)}/{a.positions}",flush=True)
+                    if empty_streak>=max_empty:
+                        raise RuntimeError("too many consecutive empty teacher games; check FSF compatibility, node budget and MultiPV")
+                    continue
+                empty_streak=0
+                save_rows(out,rows);last_saved=len(rows)
+                print(f"teacher game={game_no} positions={len(rows)}/{a.positions} (+{len(rows)-before}, checkpoint saved, missing={missing})",flush=True)
+    finally:
+        # A failing search or Ctrl+C can happen midway through a good game.
+        if len(rows)>last_saved:
+            save_rows(out,rows)
+            print(f"preserved {len(rows)} teacher rows in {out}",flush=True)
+    print(f"saved {len(rows)} teacher rows to {out}",flush=True)
 
 def validate_row(r):
     if r.get("format")!=1 or r.get("variant")!=VARIANT:raise ValueError("invalid dataset format")
@@ -194,12 +232,12 @@ def main():
         q.add_argument("--fsf");q.add_argument("--threads",type=int,default=1);q.add_argument("--hash-mb",type=int,default=64);q.add_argument("--evalfile");q.add_argument("--nodes",type=int,default=2000)
     def engine(q):
         q.add_argument("--engine",required=True);q.add_argument("--model",required=True);q.add_argument("--device",default="auto");q.add_argument("--visits",type=int,default=128);q.add_argument("--max-plies",type=int,default=320)
-    q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.set_defaults(func=teacher_data)
+    q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.add_argument("--resume-data",action="store_true",help="continue from an existing teacher JSONL to the total --positions target");q.add_argument("--max-empty-games",type=int,default=12);q.set_defaults(func=teacher_data)
     q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.set_defaults(func=train)
     q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--out",required=True);q.set_defaults(func=selfplay)
     q=sub.add_parser("arena");base(q);engine(q);fsf(q);q.add_argument("--opponent");q.add_argument("--opponent-visits",type=int);q.add_argument("--pairs",type=int,default=20);q.add_argument("--opening-plies",type=int,default=4);q.add_argument("--out");q.set_defaults(func=arena)
     a=p.parse_args()
-    for k in ("seed","positions","nodes","threads","hash_mb","multipv","max_plies","temperature","channels","blocks","epochs","batch","lr","visits","games","parallel","pairs"):
+    for k in ("seed","positions","nodes","threads","hash_mb","multipv","max_empty_games","max_plies","temperature","channels","blocks","epochs","batch","lr","visits","games","parallel","pairs"):
         if hasattr(a,k) and getattr(a,k)<=0 and k!="seed":p.error(f"--{k.replace('_','-')} must be positive")
     if getattr(a,"teacher_fraction",None) is not None and not 0<=a.teacher_fraction<1:p.error("teacher fraction must be in [0,1)")
     if a.command=="teacher" and not a.fsf:p.error("--fsf required")

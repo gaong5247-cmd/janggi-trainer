@@ -6,14 +6,19 @@ from pathlib import Path
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--engine",required=True);p.add_argument("--fsf",required=True);p.add_argument("--evalfile")
-    p.add_argument("--run",required=True);p.add_argument("--teacher-positions",type=int,default=20000)
+    p.add_argument("--run",required=True);p.add_argument("--resume-teacher",action="store_true",help="continue a run interrupted before initial training");p.add_argument("--teacher-multipv",type=int,default=8);p.add_argument("--teacher-positions",type=int,default=20000)
     p.add_argument("--teacher-nodes",type=int,default=2000);p.add_argument("--arena-nodes",type=int,default=2000)
     p.add_argument("--threads",type=int,default=2);p.add_argument("--generations",type=int,default=5)
     p.add_argument("--selfplay-games",type=int,default=64);p.add_argument("--parallel",type=int,default=16)
     p.add_argument("--visits",type=int,default=128);p.add_argument("--pairs",type=int,default=20)
     p.add_argument("--epochs",type=int,default=3);p.add_argument("--batch",type=int,default=128)
     p.add_argument("--device",default="auto");p.add_argument("--seed",type=int,default=42)
-    a=p.parse_args();run=Path(a.run).resolve();run.mkdir(parents=True,exist_ok=False)
+    a=p.parse_args();run=Path(a.run).resolve()
+    if a.resume_teacher:
+        if not run.is_dir():p.error("--resume-teacher needs an existing run directory")
+        if (run/"champion.pt").exists() or (run/"teacher_arena_000.json").exists() or any(run.glob("gen_*")):
+            p.error("--resume-teacher only supports runs interrupted before the initial model was saved")
+    else:run.mkdir(parents=True,exist_ok=False)
     cli=Path(__file__).with_name("pipeline.py")
     def invoke(*args):
         cmd=[sys.executable,str(cli),*map(str,args)]
@@ -22,7 +27,7 @@ def main():
     engine=["--engine",a.engine,"--visits",a.visits,"--device",a.device]
     train=["--epochs",a.epochs,"--batch",a.batch,"--device",a.device]
     teacher=run/"teacher.jsonl";champion=run/"champion.pt"
-    invoke("teacher",*fsf,"--nodes",a.teacher_nodes,"--positions",a.teacher_positions,"--seed",a.seed,"--out",teacher)
+    invoke("teacher",*fsf,"--nodes",a.teacher_nodes,"--multipv",a.teacher_multipv,"--positions",a.teacher_positions,"--seed",a.seed,"--out",teacher,*(["--resume-data"] if a.resume_teacher else []))
     invoke("train",*train,"--data",teacher,"--seed",a.seed,"--out",champion)
     invoke("arena",*engine,*fsf,"--model",champion,"--nodes",a.arena_nodes,"--pairs",a.pairs,"--seed",a.seed,"--out",run/"teacher_arena_000.json")
     replay=[]
