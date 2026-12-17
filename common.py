@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
-import re, random, json, os, math
+import re, random, json, os, math, time, tempfile
 from pathlib import Path
 import numpy as np
 
@@ -71,12 +71,35 @@ def stable_softmax(values, temperature=1.):
     a=np.asarray(values,dtype=np.float64)/temperature
     a=np.exp(a-a.max());return (a/a.sum()).tolist()
 
+def replace_with_retry(src, dst, attempts=15):
+    """Atomic replacement, tolerating transient Windows sharing violations."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src,dst)
+            return
+        except PermissionError as exc:
+            if attempt==attempts-1:
+                raise PermissionError(f"Cannot replace {dst}; close programs viewing the file. Staged data retained at {src}: {exc}") from exc
+            if attempt==0:
+                print(f"Temporary file lock: {dst}; retrying atomic save...",flush=True)
+            time.sleep(min(1.5,.08*2**attempt))
+
 def save_rows(path, rows):
     p=Path(path);p.parent.mkdir(parents=True,exist_ok=True)
     tmp=p.with_name(p.name+".tmp")
-    with tmp.open("w",encoding="utf-8") as f:
-        for row in rows: f.write(json.dumps(row,separators=(",",":"))+"\n")
-    os.replace(tmp,p)
+    # Write to a unique staging file, then publish a complete recovery
+    # snapshot. An interrupted write cannot destroy a previous valid .tmp.
+    fd,stage=tempfile.mkstemp(prefix=p.name+".",suffix=".staging",dir=p.parent)
+    stage=Path(stage)
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as f:
+            for row in rows:f.write(json.dumps(row,separators=(",",":"),allow_nan=False)+"\n")
+            f.flush();os.fsync(f.fileno())
+    except BaseException:
+        stage.unlink(missing_ok=True)
+        raise
+    replace_with_retry(stage,tmp)
+    replace_with_retry(tmp,p)
 
 def load_rows(paths):
     for path in paths:

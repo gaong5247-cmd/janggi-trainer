@@ -1,4 +1,5 @@
-import unittest,random,sys
+import unittest,random,sys,tempfile
+from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from common import *
@@ -22,4 +23,30 @@ class Encoding(unittest.TestCase):
         for score in [-2000,-100,0,100,2000]:
             p=wdl(score);self.assertAlmostEqual(sum(p),1);self.assertTrue(all(0<=v<=1 for v in p))
         self.assertEqual(result_wdl(-1),[0,0,1])
+class Checkpoint(unittest.TestCase):
+    def test_windows_transient_sharing_violation(self):
+        with tempfile.TemporaryDirectory() as d:
+            target=Path(d)/"data.jsonl";save_rows(target,[{"n":1}])
+            replace=os.replace;attempts=[]
+            def flaky(src,dst):
+                if Path(dst)==target:
+                    attempts.append(1)
+                    if len(attempts)<3:raise PermissionError("mock WinError 5")
+                return replace(src,dst)
+            with patch("common.os.replace",side_effect=flaky),patch("common.time.sleep"):
+                save_rows(target,[{"n":1},{"n":2}])
+            self.assertEqual(len(attempts),3)
+            self.assertEqual(list(load_rows([target])),[{"n":1},{"n":2}])
+    def test_persistent_lock_preserves_last_valid_and_staged_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            target=Path(d)/"data.jsonl";save_rows(target,[{"n":1}])
+            replace=os.replace
+            def locked(src,dst):
+                if Path(dst)==target:raise PermissionError("mock WinError 5")
+                return replace(src,dst)
+            with patch("common.os.replace",side_effect=locked),patch("common.time.sleep"):
+                with self.assertRaisesRegex(PermissionError,"Staged data retained"):
+                    save_rows(target,[{"n":1},{"n":2}])
+            self.assertEqual(list(load_rows([target])),[{"n":1}])
+            self.assertEqual(list(load_rows([target.with_name("data.jsonl.tmp")])),[{"n":1},{"n":2}])
 if __name__=="__main__":unittest.main()

@@ -94,7 +94,10 @@ GPU training and neural self-play still use the existing batch settings.
 ### Restarting an interrupted teacher run
 
 Teacher data are now saved atomically after each productive game and on
-interruption. A game with no exact PV is skipped; missing PVs are retried
+interruption. Temporary Windows sharing violations are retried with bounded
+backoff, preserving the last readable JSONL and a complete .tmp snapshot if
+the destination stays locked. Close editors or preview panes viewing the
+dataset before resuming; validated pending snapshots are recovered automatically. A game with no exact PV is skipped; missing PVs are retried
 with higher node budget and MultiPV 1. After 12 consecutive empty games
 (the default), generation stops with diagnostics instead of looping forever.
 The original rules mismatch checks remain strict.

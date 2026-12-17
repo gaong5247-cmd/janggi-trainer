@@ -71,12 +71,35 @@ def teacher_game_task(a,seed,game_id,limit):
     except Exception:
         return rows,0,"error",traceback.format_exc()
 
+def recover_teacher_snapshot(out,rows,target):
+    staged=out.with_name(out.name+".tmp")
+    if not staged.exists():return rows
+    try:
+        # A complete, validated snapshot must extend the primary data exactly.
+        with staged.open("rb") as f:
+            f.seek(0,os.SEEK_END)
+            if f.tell()==0:return rows
+            f.seek(-1,os.SEEK_END)
+            if f.read(1)!=b"\n":raise ValueError("incomplete snapshot")
+        recovered=[validate_row(r) for r in load_rows([staged])]
+        if len(recovered)>target or recovered[:len(rows)]!=rows or any(r["source"]!="fsf" for r in recovered):
+            raise ValueError("snapshot does not match current teacher run")
+    except (ValueError,KeyError,TypeError) as exc:
+        print(f"ignoring invalid recovery snapshot {staged}: {exc}",flush=True)
+        return rows
+    if len(recovered)>len(rows):
+        replace_with_retry(staged,out)
+        print(f"recovered {len(recovered)-len(rows)} extra teacher rows from staged snapshot",flush=True)
+        return recovered
+    return rows
+
 def teacher_data(a):
     out=Path(a.out);resume=getattr(a,"resume_data",False);rows=[]
-    if resume and out.exists():
-        rows=[validate_row(r) for r in load_rows([out])]
+    if resume:
+        if out.exists():rows=[validate_row(r) for r in load_rows([out])]
         if any(r["source"]!="fsf" for r in rows):raise ValueError("resume-data requires an FSF teacher dataset")
         if len(rows)>a.positions:raise ValueError("existing dataset exceeds requested position count")
+        rows=recover_teacher_snapshot(out,rows,a.positions)
         print(f"resuming {len(rows)}/{a.positions} teacher rows",flush=True)
     if len(rows)==a.positions:
         print(f"teacher target already reached: {out}",flush=True);return
@@ -212,7 +235,7 @@ def train(a):
         print(json.dumps(dict(epoch=ep+1,train=t,validation=v)),flush=True)
         if v["loss"]<best:
             best=v["loss"];tmp=p.with_name(p.name+".tmp")
-            torch.save(dict(format=1,arch=arch,model=net.state_dict(),validation=v,epoch=ep+1),tmp);os.replace(tmp,p)
+            torch.save(dict(format=1,arch=arch,model=net.state_dict(),validation=v,epoch=ep+1),tmp);replace_with_retry(tmp,p)
     print(f"checkpoint saved: {p}",flush=True)
 
 def selfplay(a):

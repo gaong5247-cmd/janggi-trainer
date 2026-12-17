@@ -2,6 +2,7 @@
 """Run a fresh experiment. Each generation is saved separately."""
 import argparse,sys,subprocess,json,shutil
 from pathlib import Path
+from common import replace_with_retry
 
 def main():
     p=argparse.ArgumentParser()
@@ -43,7 +44,7 @@ def main():
         invoke("arena",*engine,"--model",candidate,"--opponent",champion,"--pairs",a.pairs,"--seed",a.seed+10000+g,"--out",report)
         if json.loads(report.read_text())["promote"]:
             shutil.copyfile(champion,folder/"previous_champion.pt")
-            tmp=run/"champion.tmp";shutil.copyfile(candidate,tmp);tmp.replace(champion)
+            tmp=run/"champion.tmp";shutil.copyfile(candidate,tmp);replace_with_retry(tmp,champion)
             print(f"GEN {g}: promoted",flush=True)
         else:print(f"GEN {g}: rejected; retaining champion",flush=True)
         invoke("arena",*engine,*fsf,"--model",champion,"--nodes",a.arena_nodes,"--pairs",a.pairs,"--seed",a.seed,"--out",folder/"teacher_arena.json")

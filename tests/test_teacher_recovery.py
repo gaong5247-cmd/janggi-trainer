@@ -67,6 +67,26 @@ class Recovery(unittest.TestCase):
             with patch.object(pipeline,"Teacher",return_value=fake),patch.object(pipeline,"start_fen",return_value=START),patch.object(pipeline,"random_opening",return_value=[]),patch.object(pipeline,"inspect",return_value=(START,[],0.)):
                 with self.assertRaisesRegex(RuntimeError,"too many consecutive"):pipeline.teacher_data(self.args(out))
                 self.assertEqual(fake.game,3)
+    def test_valid_pending_snapshot_recovery(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"teacher.jsonl"
+            first=pipeline.row("g:1",START,[],["a1a2"],[("a1a2",1.)],[.5,.2,.3],"fsf")
+            second=dict(first,game="g:2")
+            pipeline.save_rows(out,[first])
+            staged=out.with_name(out.name+".tmp")
+            pipeline.save_rows(staged,[first,second])
+            recovered=pipeline.recover_teacher_snapshot(out,[first],3)
+            self.assertEqual(recovered,[first,second])
+            self.assertEqual(list(load_rows([out])),recovered)
+    def test_invalid_pending_snapshot_is_not_promoted(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"teacher.jsonl"
+            first=pipeline.row("g:1",START,[],["a1a2"],[("a1a2",1.)],[.5,.2,.3],"fsf")
+            pipeline.save_rows(out,[first])
+            staged=out.with_name(out.name+".tmp")
+            staged.write_text('{"bad":',encoding="utf-8")
+            self.assertEqual(pipeline.recover_teacher_snapshot(out,[first],3),[first])
+            self.assertEqual(list(load_rows([out])),[first])
     def test_worker_budget(self):
         self.assertEqual(pipeline.teacher_workers(0,1,100,cpus=16),(16,16))
         self.assertEqual(pipeline.teacher_workers(0,2,100,cpus=16),(8,16))
