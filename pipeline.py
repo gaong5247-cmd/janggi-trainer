@@ -8,6 +8,7 @@ import numpy as np
 from common import *
 from rules import inspect,random_opening
 from clients import Teacher,Engine
+from viewer import LiveViewer, game_view, default_watch
 
 def row(game,current,moves,legal,policy,target,source):
     return dict(format=1,variant=VARIANT,game=game,fen=current,history=list(moves[-4:]),
@@ -243,14 +244,16 @@ def selfplay(a):
     if not a.model:raise ValueError("self-play requires trained checkpoint")
     rng=random.Random(a.seed); rows=[];run=uuid.uuid4().hex;complete=0;truncated=0
     launched=0;active=[]
-    with Engine(a.engine,a.model,a.device) as engine:
+    with LiveViewer(getattr(a,"watch",False)) as viewer, Engine(a.engine,a.model,a.device) as engine:
         while launched<a.games or active:
             while launched<a.games and len(active)<a.parallel:
                 launched+=1
                 active.append(dict(fen=start_fen(rng),moves=[],rows=[],id=f"{run}:{launched}"))
-            live=[]
+            live=[];frames=[]
             for g in active:
                 cur,legal,result=inspect(g["fen"],g["moves"])
+                if viewer.process is not None:
+                    frames.append(game_view(g,cur,"finished" if result is not None else "capped" if len(g["moves"])>=a.max_plies else "playing"))
                 if result is not None:
                     # Result is relative to side to move after the whole sequence.
                     for ply,r in g["rows"]:
@@ -260,6 +263,7 @@ def selfplay(a):
                 elif len(g["moves"])>=a.max_plies:truncated+=1
                 else:g["cur"]=cur;g["legal"]=legal;live.append(g)
             active=live
+            viewer.publish(frames,launched=launched,complete=complete,truncated=truncated,rows=len(rows),total=a.games,visits=a.visits)
             if not active:continue
             reports=engine.search([dict(fen=g["fen"],moves=g["moves"]) for g in active],a.visits,True,rng.randrange(1<<63))
             for g,report in zip(active,reports):
@@ -324,7 +328,7 @@ def main():
         q.add_argument("--engine",required=True);q.add_argument("--model",required=True);q.add_argument("--device",default="auto");q.add_argument("--visits",type=int,default=128);q.add_argument("--max-plies",type=int,default=320)
     q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.add_argument("--workers",type=int,default=0,help="parallel FSF games; 0 = automatic logical CPU budget");q.add_argument("--resume-data",action="store_true",help="continue from an existing teacher JSONL to the total --positions target");q.add_argument("--max-empty-games",type=int,default=12);q.set_defaults(func=teacher_data)
     q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.set_defaults(func=train)
-    q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--out",required=True);q.set_defaults(func=selfplay)
+    q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--out",required=True);q.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="live Tkinter spectator (default on desktop; --no-watch for headless)");q.set_defaults(func=selfplay)
     q=sub.add_parser("arena");base(q);engine(q);fsf(q);q.add_argument("--opponent");q.add_argument("--opponent-visits",type=int);q.add_argument("--pairs",type=int,default=20);q.add_argument("--opening-plies",type=int,default=4);q.add_argument("--out");q.set_defaults(func=arena)
     a=p.parse_args()
     for k in ("seed","positions","nodes","threads","hash_mb","multipv","max_empty_games","max_plies","temperature","channels","blocks","epochs","batch","lr","visits","games","parallel","pairs"):

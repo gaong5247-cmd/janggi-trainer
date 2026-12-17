@@ -70,6 +70,27 @@ train_next.bat
 gate.bat
 ```
 
+### Live self-play spectator (Tkinter)
+
+On Windows, the spectator opens automatically during each self-play stage
+(not during teacher generation, training, or arena). Watch any active game
+with live 9×10 board, palace diagonals, latest move highlights, side to move,
+and completed-game/data counters. The four opening arrangements per side
+are already sampled independently by the training pipeline.
+
+```bat
+selfplay.bat --watch
+run_all.bat --no-watch
+```
+
+The viewer runs in a separate Python process with a bounded non-blocking
+snapshot queue. Closing or pausing it does not pause training; fast moves
+may skip visual frames rather than slow down search. The window closes when
+that self-play stage ends. No additional pip dependency is required on a
+standard Windows Python installation with Tcl/Tk. For a headless environment,
+use `--no-watch`. The external hanja artwork is bundled offline; see
+[artwork attribution and license](assets/janggi/ATTRIBUTION.md).
+
 ### Parallel CPU teacher data generation
 
 Automatic logical-CPU budgeting is now the default. Each worker owns a

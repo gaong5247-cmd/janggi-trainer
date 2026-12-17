@@ -3,6 +3,7 @@
 import argparse,sys,subprocess,json,shutil
 from pathlib import Path
 from common import replace_with_retry
+from viewer import default_watch
 
 def main():
     p=argparse.ArgumentParser()
@@ -14,6 +15,7 @@ def main():
     p.add_argument("--visits",type=int,default=128);p.add_argument("--pairs",type=int,default=20)
     p.add_argument("--epochs",type=int,default=3);p.add_argument("--batch",type=int,default=128)
     p.add_argument("--device",default="auto");p.add_argument("--seed",type=int,default=42)
+    p.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="show a live self-play board")
     a=p.parse_args();run=Path(a.run).resolve()
     if a.resume_teacher:
         if not run.is_dir():p.error("--resume-teacher needs an existing run directory")
@@ -35,7 +37,7 @@ def main():
     for g in range(1,a.generations+1):
         folder=run/f"gen_{g:03}";folder.mkdir()
         data=folder/"selfplay.jsonl";candidate=folder/"candidate.pt"
-        invoke("selfplay",*engine,"--model",champion,"--games",a.selfplay_games,"--parallel",a.parallel,"--seed",a.seed+g,"--out",data)
+        invoke("selfplay",*engine,"--model",champion,"--games",a.selfplay_games,"--parallel",a.parallel,"--seed",a.seed+g,"--out",data,"--watch" if a.watch else "--no-watch")
         replay.append(data)
         fraction=[.30,.15,.05][g-1] if g<=3 else 0.
         invoke("train",*train,"--data",teacher,*replay[-4:],"--resume",champion,"--teacher-fraction",fraction,
