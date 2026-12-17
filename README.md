@@ -14,6 +14,71 @@ be passed via `--evalfile`; without one the teacher uses its available
 evaluation. The upstream teacher is a separate executable, not linked
 into Rust. Use a verified compatible pyffish/FSF version.
 
+## Windows quick start (.bat)
+
+Open Command Prompt in this directory (or double-click individual scripts).
+Recommended: Python 3.11/3.12 x64. Rust and Git are needed only if building the
+engine from source; alternatively download the Windows artifact from the
+Janggi-zero GitHub Actions run and point the config at its extracted executable.
+
+```bat
+install.bat
+setup_engines.bat --download-fsf --build
+doctor.bat
+```
+
+- `install.bat`: creates/reuses private `.venv`. Auto-selects CPU or CUDA 12.8
+  from NVIDIA availability. Use `install.bat cpu`, `install.bat cu126`,
+  or `install.bat cu128` to override. CUDA selection verifies a real GPU
+  operation and does not silently fall back to CPU. Update GPU drivers or
+  choose CPU if your GPU does not support the selected PyTorch wheel.
+- `setup_engines.bat`: optional interactive engine setup.
+  `get_fsf.bat` downloads only a compatible official largeboard release.
+  If that asset is unavailable, manually download an appropriate binary
+  from [FSF releases](https://github.com/fairy-stockfish/Fairy-Stockfish/releases).
+  `build_engine.bat` builds/tests the sibling Janggi-zero repository, or
+  clones it under `engines/` if missing. No updates to existing source checkout
+  are performed automatically.
+- `configure.bat`: set FSF, Janggi-zero, optional janggi NNUE file and device
+  interactively. Defaults and settings are kept in ignored
+  `config.local.json`, which can also be edited manually for tuning.
+  Example: `configure.bat --fsf "C:\engines\fairy-stockfish.exe" --engine "C:\engines\janggi-zero.exe" --device cuda`.
+- `doctor.bat`: checks imports, CUDA, VRAM, engine paths and FSF's janggi
+  UCI handshake. `test.bat`: run unit/integration tests.
+- `play.bat`: start engine protocol console with configured trained model.
+
+### Training stages
+
+| Batch | Action |
+|---|---|
+| `teacher.bat` | FSF MultiPV → data/teacher.jsonl |
+| `train.bat` | Initial model → runs/champion.pt |
+| `arena.bat` | Champion vs FSF → runs/fsf-arena.json |
+| `selfplay.bat` | Independent self-play → data/selfplay.jsonl |
+| `train_next.bat` | Train candidate from champion + replay |
+| `gate.bat` | Candidate vs champion; report only (no promotion) |
+| `run_all.bat` | New timestamped experiment with automatic conditional promotion |
+
+For a small first test:
+
+```bat
+teacher.bat --positions 1000 --nodes 1000
+train.bat --batch 64 --epochs 2
+arena.bat --pairs 2 --visits 32
+selfplay.bat --games 8 --parallel 4 --visits 64
+train_next.bat
+gate.bat
+```
+
+For the completely automatic loop: `run_all.bat`. All CLI options can be
+appended to the stage BATs, for example `run_all.bat --parallel 8 --generations 3`.
+Stage outputs are protected from accidental replacement; set a different
+`--out` or explicitly use `--overwrite` when appropriate. The automated
+loop creates a separate run directory and does not replace the manual
+champion. Configure the champion path in `config.local.json` to use a model
+from a completed run. GPU training time and driver compatibility depend on
+your PC; the CPU-only Windows CI is a smoke test, not a CUDA benchmark.
+
 ## Start the whole experiment (Windows example)
 ```powershell
 python run_cycle.py --engine ../Janggi-zero/target/release/janggi-zero.exe --fsf C:/engines/fairy-stockfish.exe --run runs/first --teacher-positions 20000 --teacher-nodes 2000 --generations 5 --visits 128 --selfplay-games 64 --parallel 16 --batch 128 --device cuda

@@ -1,0 +1,58 @@
+name: Windows batch smoke
+on:
+  push:
+    paths:
+      - "**.bat"
+      - "windows_launcher.py"
+      - "requirements.txt"
+      - "tests/test_windows_launcher.py"
+      - ".github/workflows/windows-bat.yml"
+  pull_request:
+    paths:
+      - "**.bat"
+      - "windows_launcher.py"
+      - "requirements.txt"
+      - "tests/test_windows_launcher.py"
+      - ".github/workflows/windows-bat.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: trainer
+      - uses: actions/checkout@v4
+        with:
+          repository: gaong5247-cmd/Janggi-zero
+          path: Janggi-zero
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU environment
+        shell: cmd
+        working-directory: trainer
+        run: call install.bat cpu
+      - name: Build engine and configure
+        shell: cmd
+        working-directory: trainer
+        run: |
+          call build_engine.bat --source ../Janggi-zero || exit /b 1
+          call configure.bat --device cpu || exit /b 1
+          call doctor.bat --allow-missing-engines || exit /b 1
+      - name: Tests and batch entry points
+        shell: cmd
+        working-directory: trainer
+        run: |
+          call test.bat || exit /b 1
+          call teacher.bat --help || exit /b 1
+          call train.bat --help || exit /b 1
+          call selfplay.bat --help || exit /b 1
+          call train_next.bat --help || exit /b 1
+          call arena.bat --help || exit /b 1
+          call gate.bat --help || exit /b 1
+          call run_all.bat --help || exit /b 1
+          call play.bat --help || exit /b 1

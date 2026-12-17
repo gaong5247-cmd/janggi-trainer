@@ -4,3 +4,7 @@ data/
 runs/
 *.pt
 *.tmp
+
+config.local.json
+engines/
+*.download
