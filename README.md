@@ -91,6 +91,32 @@ standard Windows Python installation with Tcl/Tk. For a headless environment,
 use `--no-watch`. The external hanja artwork is bundled offline; see
 [artwork attribution and license](assets/janggi/ATTRIBUTION.md).
 
+### Faster neural gates
+
+Neural-vs-neural gates now batch 16 concurrent games by default, without
+changing visits or the fixed paired-bootstrap promotion rule. The two
+models take turns evaluating their own batch; only complete color-swapped
+pairs are counted, in predetermined opening order. FSF arenas retain their
+sequential opponent path.
+
+```bat
+gate.bat --model runs/candidate.pt --opponent runs/champion.pt --visits 16 --pairs 24 --arena-parallel 32 --out runs/gate_fast.json
+```
+
+For optional sequential evaluation, use `--sequential --pairs 48 --min-pairs 12`.
+The mixture betting e-values use bounded paired scores and an evidence
+threshold of 1/alpha (20 by default). This is an anytime-valid test under
+independently sampled openings and the conditional mean null, not classical
+SPRT. Early rejection can occur after min-pairs; promotion still needs at
+least 20 pairs, no capped games, and the old paired bootstrap safeguard.
+When the test reaches the maximum without sufficient evidence, it returns
+inconclusive and preserves the Champion. There is no fixed-test fallback
+after repeated peeking. The bootstrap lower bound is descriptive when
+stopped sequentially. The reports include actual/requested pairs, early
+stop, decision, elapsed seconds and e-values. The same options can be used
+in the cycle with `--arena-parallel` and `--sequential-gate`. Actual speed
+gains depend on GPU utilization and must be benchmarked.
+
 ### Quality-aware training experiments
 
 The default legacy path still works. For selective FSF reanalysis of an

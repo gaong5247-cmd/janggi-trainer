@@ -10,6 +10,7 @@ from rules import inspect,random_opening
 from clients import Teacher,Engine
 from viewer import LiveViewer, game_view, default_watch
 from adaptive import teacher_target, policy_weight, search_groups, reanalyse
+from arena_batch import paired_openings, batched_pairs, evidence, sequential_decision
 
 def row(game,current,moves,legal,policy,target,source):
     return dict(format=1,variant=VARIANT,game=game,fen=current,history=list(moves[-4:]),
@@ -327,35 +328,63 @@ def paired_score(pairs,seed):
 
 def arena(a):
     rng=random.Random(a.seed);pairs=[];counts=dict(win=0,draw=0,loss=0,capped=0)
+    started=time.monotonic();decision=None
+    parallel=getattr(a,"arena_parallel",16);sequential=getattr(a,"sequential",False)
+    # FSF opponent remains sequential, preserving its search-state semantics.
+    openings=paired_openings(a,rng,start_fen,random_opening)
+    def serial(candidate,opponent):
+        for fen,opening in openings:
+            scores=[];capped=0
+            for color in (0,1):
+                moves=list(opening);opponent.newgame()
+                while True:
+                    cur,legal,end=inspect(fen,moves)
+                    if end is not None:
+                        val=end if len(moves)%2==color else -end
+                        score=(val+1)/2;break
+                    if len(moves)>=a.max_plies:score=.5;capped+=1;break
+                    if len(moves)%2==color:m=candidate.search([dict(fen=fen,moves=moves)],a.visits)[0]["bestmove"]
+                    else:m,_=opponent.analyse(fen,moves,a.nodes)
+                    if m not in legal:raise RuntimeError(f"illegal arena move {m}")
+                    moves.append(m)
+                scores.append(score)
+            yield scores,capped
+    print(f"arena started pairs={a.pairs} parallel_games={parallel if a.opponent else 1} sequential={sequential}",flush=True)
     with Engine(a.engine,a.model,a.device) as candidate:
         opponent=Engine(a.engine,a.opponent,a.device) if a.opponent else Teacher(a.fsf,a.threads,1,a.hash_mb,a.evalfile)
         with opponent:
-            for pair in range(a.pairs):
-                fen=start_fen(rng);opening=random_opening(fen,rng,a.opening_plies);scores=[]
-                for color in (0,1):
-                    moves=list(opening)
-                    if isinstance(opponent,Teacher):opponent.newgame()
-                    while True:
-                        cur,legal,end=inspect(fen,moves)
-                        if end is not None:
-                            val=end if len(moves)%2==color else -end
-                            score=(val+1)/2;break
-                        if len(moves)>=a.max_plies:score=.5;counts["capped"]+=1;break
-                        if len(moves)%2==color:m=candidate.search([dict(fen=fen,moves=moves)],a.visits)[0]["bestmove"]
-                        elif isinstance(opponent,Teacher):m,_=opponent.analyse(fen,moves,a.nodes)
-                        else:m=opponent.search([dict(fen=fen,moves=moves)],a.opponent_visits or a.visits)[0]["bestmove"]
-                        if m not in legal:raise RuntimeError(f"illegal arena move {m}")
-                        moves.append(m)
-                    scores.append(score);counts["win" if score==1 else "draw" if score==.5 else "loss"]+=1
-                pairs.append(scores);print(f"pair {pair+1}/{a.pairs}: {scores} {counts}",flush=True)
+            games=batched_pairs(a,openings,candidate,opponent,inspect) if a.opponent else serial(candidate,opponent)
+            try:
+                for scores,capped in games:
+                    counts["capped"]+=capped
+                    for score in scores:counts["win" if score==1 else "draw" if score==.5 else "loss"]+=1
+                    pairs.append(scores)
+                    win_e,loss_e=evidence(pairs) if sequential else (None,None)
+                    suffix=f" e_win={win_e:.3f} e_loss={loss_e:.3f}" if sequential else ""
+                    print(f"pair {len(pairs)}/{a.pairs}: {scores} {counts}{suffix}",flush=True)
+                    if sequential:
+                        decision=sequential_decision(pairs,counts["capped"],a.min_pairs,a.alpha)
+                        if decision:break
+            finally:
+                games.close()
     score,lower=paired_score(pairs,a.seed)
-    # Paired bootstrap is an exploratory gate, not a formal Elo/SPRT proof.
-    promote=bool(a.pairs>=20 and lower>.5 and counts["capped"]==0)
-    report=dict(**counts,pairs=a.pairs,score=score,paired_lower_95=lower,promote=promote,
-                budget=dict(visits=a.visits,opponent_visits=(a.opponent_visits or a.visits) if a.opponent else None,fsf_nodes=None if a.opponent else a.nodes),
+    fixed_pass=bool(len(pairs)>=20 and lower>.5 and counts["capped"]==0)
+    if sequential:
+        # No fixed-sample fallback after repeated looks: require evidence
+        # threshold for promotion, plus the original gate safeguards.
+        promote=bool(decision=="early_promote" and fixed_pass)
+        decision=("promote" if promote else "reject" if decision=="early_reject" else "inconclusive")
+        win_e,loss_e=evidence(pairs)
+    else:
+        promote=fixed_pass;decision="promote" if promote else "not_promoted";win_e=loss_e=None
+    report=dict(**counts,pairs=len(pairs),requested_pairs=a.pairs,score=score,paired_lower_95=lower,promote=promote,
+                decision=decision,early_stopped=len(pairs)<a.pairs,elapsed_seconds=round(time.monotonic()-started,3),
+                sequential=sequential,e_win=win_e,e_loss=loss_e,alpha=a.alpha if sequential else None,
+                budget=dict(visits=a.visits,opponent_visits=(a.opponent_visits or a.visits) if a.opponent else None,fsf_nodes=None if a.opponent else a.nodes,parallel_games=parallel if a.opponent else 1),
                 model=str(a.model),opponent=str(a.opponent or a.fsf),pair_scores=pairs)
     if a.out:
-        p=Path(a.out);p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(report,indent=2))
+        p=Path(a.out);p.parent.mkdir(parents=True,exist_ok=True);tmp=p.with_name(p.name+".tmp")
+        tmp.write_text(json.dumps(report,indent=2));replace_with_retry(tmp,p)
     print(json.dumps(report),flush=True);return report
 
 def main():
@@ -368,7 +397,7 @@ def main():
     q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.add_argument("--workers",type=int,default=0,help="parallel FSF games; 0 = automatic logical CPU budget");q.add_argument("--resume-data",action="store_true",help="continue from an existing teacher JSONL to the total --positions target");q.add_argument("--max-empty-games",type=int,default=12);q.set_defaults(func=teacher_data)
     q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.add_argument("--distill-weight",type=float,default=0.);q.add_argument("--legacy-policy-weight",type=float,default=1.);q.add_argument("--patience",type=int,default=1);q.set_defaults(func=train)
     q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--out",required=True);q.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="live Tkinter spectator (default on desktop; --no-watch for headless)");q.add_argument("--deep-visits",type=int,default=0);q.add_argument("--deep-fraction",type=float,default=0.);q.add_argument("--cheap-policy-weight",type=float,default=0.);q.set_defaults(func=selfplay)
-    q=sub.add_parser("arena");base(q);engine(q);fsf(q);q.add_argument("--opponent");q.add_argument("--opponent-visits",type=int);q.add_argument("--pairs",type=int,default=20);q.add_argument("--opening-plies",type=int,default=4);q.add_argument("--out");q.set_defaults(func=arena)
+    q=sub.add_parser("arena");base(q);engine(q);fsf(q);q.add_argument("--opponent");q.add_argument("--opponent-visits",type=int);q.add_argument("--pairs",type=int,default=20);q.add_argument("--opening-plies",type=int,default=4);q.add_argument("--out");q.add_argument("--arena-parallel",type=int,default=16,help="concurrent games for neural gates, even, 2-512");q.add_argument("--sequential",action="store_true",help="optional anytime-valid paired evidence stopping");q.add_argument("--min-pairs",type=int,default=12);q.add_argument("--alpha",type=float,default=.05);q.set_defaults(func=arena)
     q=sub.add_parser("reanalyse");base(q);fsf(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--positions",type=int,default=512);q.add_argument("--workers",type=int,default=4);q.add_argument("--multipv",type=int,default=8);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--value-mix",type=float,default=.5);q.set_defaults(func=lambda a:reanalyse(a,validate_row,inspect,Teacher))
     a=p.parse_args()
     for k in ("seed","positions","nodes","threads","hash_mb","multipv","max_empty_games","max_plies","temperature","channels","blocks","epochs","batch","lr","visits","games","parallel","pairs"):
@@ -377,6 +406,8 @@ def main():
     if a.command=="teacher" and not a.fsf:p.error("--fsf required")
     if a.command=="teacher" and a.workers<0:p.error("--workers must be >= 0 (0 = auto)")
     if a.command=="arena" and bool(a.fsf)==bool(a.opponent):p.error("choose exactly one of --fsf and --opponent")
+    if a.command=="arena" and (not 2<=a.arena_parallel<=512 or a.arena_parallel%2):p.error("--arena-parallel must be even and in [2,512]")
+    if a.command=="arena" and a.sequential and (not a.opponent or not 0<a.alpha<1 or not 1<=a.min_pairs<=a.pairs or (a.opponent_visits is not None and a.opponent_visits!=a.visits)):p.error("sequential gate needs a neural opponent, equal visits, valid alpha/min-pairs")
     if a.command=="selfplay" and not 1<=a.parallel<=512:p.error("parallel must be in [1,512]")
     for k in ("distill_weight","legacy_policy_weight","cheap_policy_weight","deep_fraction","value_mix"):
         if hasattr(a,k) and not 0<=getattr(a,k)<=1:p.error(f"--{k.replace('_','-')} must be in [0,1]")

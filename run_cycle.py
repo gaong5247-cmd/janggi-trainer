@@ -16,6 +16,7 @@ def main():
     p.add_argument("--epochs",type=int,default=3);p.add_argument("--batch",type=int,default=128)
     p.add_argument("--device",default="auto");p.add_argument("--seed",type=int,default=42)
     p.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="show a live self-play board")
+    p.add_argument("--arena-parallel",type=int,default=16);p.add_argument("--sequential-gate",action="store_true")
     a=p.parse_args();run=Path(a.run).resolve()
     if a.resume_teacher:
         if not run.is_dir():p.error("--resume-teacher needs an existing run directory")
@@ -43,7 +44,7 @@ def main():
         invoke("train",*train,"--data",teacher,*replay[-4:],"--resume",champion,"--teacher-fraction",fraction,
                "--seed",a.seed+g,"--out",candidate)
         report=folder/"gate.json"
-        invoke("arena",*engine,"--model",candidate,"--opponent",champion,"--pairs",a.pairs,"--seed",a.seed+10000+g,"--out",report)
+        invoke("arena",*engine,"--model",candidate,"--opponent",champion,"--pairs",a.pairs,"--seed",a.seed+10000+g,"--out",report,"--arena-parallel",a.arena_parallel,*(["--sequential"] if a.sequential_gate else []))
         if json.loads(report.read_text())["promote"]:
             shutil.copyfile(champion,folder/"previous_champion.pt")
             tmp=run/"champion.tmp";shutil.copyfile(candidate,tmp);replace_with_retry(tmp,champion)
