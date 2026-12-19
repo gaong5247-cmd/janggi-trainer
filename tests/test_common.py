@@ -4,6 +4,16 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from common import *
 class Encoding(unittest.TestCase):
+    def test_precision_default_and_override(self):
+        with patch.dict(os.environ,{"JZ_PRECISION":"fp32"}):
+            self.assertFalse(amp_enabled("cuda"))
+            os.environ.pop("JZ_PRECISION")
+            self.assertFalse(amp_enabled("cuda:0"))
+        with patch.dict(os.environ,{"JZ_PRECISION":"FP16"}):
+            self.assertTrue(amp_enabled("cuda:0"))
+            self.assertFalse(amp_enabled("cpu"))
+        with patch.dict(os.environ,{"JZ_PRECISION":"bad"}):
+            with self.assertRaises(ValueError):amp_enabled("cuda")
     def test_indices(self):
         self.assertEqual({index(from_index(i)) for i in range(ACTION_SIZE)},set(range(ACTION_SIZE)))
         self.assertEqual(from_index(index("a10i1")),"a10i1")
