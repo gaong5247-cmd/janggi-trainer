@@ -204,6 +204,7 @@ def train(a):
         tr,va=mix(tr),mix(va)
     if not tr or not va:raise ValueError("empty train/validation split")
     device=("cuda" if torch.cuda.is_available() else "cpu") if a.device=="auto" else a.device
+    if a.resume and Path(a.resume).resolve()==Path(a.out).resolve():raise ValueError("candidate output must differ from Champion")
     if a.resume:net,state=load_model(a.resume,device);arch=state["arch"]
     else:arch=dict(channels=a.channels,blocks=a.blocks);net=JanggiNet(**arch).to(device)
     distill=getattr(a,"distill_weight",0.); legacy=getattr(a,"legacy_policy_weight",1.)
@@ -255,30 +256,38 @@ def train(a):
         return dict(loss=pp+qq,policy=pp,wdl=qq,top1=acc,distill=dd)
     p=Path(a.out);p.parent.mkdir(parents=True,exist_ok=True);best=float("inf")
     print(f"device={device} precision={'fp16' if amp else 'fp32'} training={len(tr)} validation={len(va)} groups={len(groups)} distill={distill} teacher_train={sum(teacher_target(r) for r in tr)} effective_policy_train={sum(policy_weight(r,legacy) for r in tr):.1f}",flush=True)
-    stale=0
+    stale=0;best_epoch=None
     for ep in range(a.epochs):
         t=epoch(trainloader,True);v=epoch(validloader,False)
         print(json.dumps(dict(epoch=ep+1,train=t,validation=v)),flush=True)
-        if v["loss"]<best:
-            best=v["loss"];stale=0;tmp=p.with_name(p.name+".tmp")
+        if math.isfinite(v["loss"]) and v["loss"]<best:
+            best=v["loss"];best_epoch=ep+1;stale=0;tmp=p.with_name(p.name+".tmp")
             torch.save(dict(format=1,arch=arch,model=net.state_dict(),validation=v,epoch=ep+1),tmp);replace_with_retry(tmp,p)
         else:
             stale+=1
             if a.patience and stale>=a.patience:print("early stopping: validation did not improve",flush=True);break
-    print(f"checkpoint saved: {p}",flush=True)
+    if best_epoch is None:raise RuntimeError("no finite validation loss; no new checkpoint saved")
+    print(f"checkpoint saved: {p} best_epoch={best_epoch} best_validation_loss={best:.6f}",flush=True)
 
 def selfplay(a):
     if a.visits<2:raise ValueError("self-play requires >=2 visits")
     if not a.model:raise ValueError("self-play requires trained checkpoint")
     rng=random.Random(a.seed); rows=[];run=uuid.uuid4().hex;complete=0;truncated=0
     deep=getattr(a,"deep_visits",0);fraction=getattr(a,"deep_fraction",0.);cheap_weight=getattr(a,"cheap_policy_weight",0.)
+    formation_queue=[];formation_counts={}
+    balanced=getattr(a,"balanced_openings",False)
     launched=0;active=[];steps=0;deep_rows=0;started=time.monotonic();last_log=started
     print(f"selfplay started games={a.games} parallel={a.parallel} visits={a.visits} device={a.device}",flush=True)
     with LiveViewer(getattr(a,"watch",False)) as viewer, Engine(a.engine,a.model,a.device) as engine:
         while launched<a.games or active:
             while launched<a.games and len(active)<a.parallel:
                 launched+=1
-                active.append(dict(fen=start_fen(rng),moves=[],rows=[],id=f"{run}:{launched}"))
+                if balanced:
+                    if not formation_queue:formation_queue=balanced_start_fens(rng)
+                    fen=formation_queue.pop()
+                else:fen=start_fen(rng)
+                formation_counts[fen]=formation_counts.get(fen,0)+1
+                active.append(dict(fen=fen,moves=[],rows=[],id=f"{run}:{launched}"))
             live=[];frames=[]
             for g in active:
                 cur,legal,result=inspect(g["fen"],g["moves"])
@@ -319,7 +328,7 @@ def selfplay(a):
                 print(f"selfplay launched={launched} complete={complete} truncated={truncated} rows={len(rows)} pending={pending} plies={steps} deep={deep_rows} speed={steps/elapsed:.1f} ply/s elapsed={elapsed:.0f}s",flush=True);last_log=now
     if not rows:raise RuntimeError("no completed self-play games; increase max plies")
     save_rows(a.out,rows)
-    print(f"selfplay games={complete} truncated={truncated} rows={len(rows)}",flush=True)
+    print(f"selfplay games={complete} truncated={truncated} rows={len(rows)} launched_formations={len(formation_counts)}/16",flush=True)
 
 def paired_score(pairs,seed):
     x=np.asarray(pairs,dtype=np.float64).mean(axis=1)
@@ -430,7 +439,7 @@ def main():
         q.add_argument("--engine",required=True);q.add_argument("--model",required=True);q.add_argument("--device",default="auto");q.add_argument("--visits",type=int,default=128);q.add_argument("--max-plies",type=int,default=320)
     q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.add_argument("--workers",type=int,default=0,help="parallel FSF games; 0 = automatic logical CPU budget");q.add_argument("--resume-data",action="store_true",help="continue from an existing teacher JSONL to the total --positions target");q.add_argument("--max-empty-games",type=int,default=12);q.set_defaults(func=teacher_data)
     q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.add_argument("--distill-weight",type=float,default=0.);q.add_argument("--legacy-policy-weight",type=float,default=1.);q.add_argument("--patience",type=int,default=1);q.set_defaults(func=train)
-    q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--out",required=True);q.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="live Tkinter spectator (default on desktop; --no-watch for headless)");q.add_argument("--deep-visits",type=int,default=0);q.add_argument("--deep-fraction",type=float,default=0.);q.add_argument("--cheap-policy-weight",type=float,default=0.);q.set_defaults(func=selfplay)
+    q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--balanced-openings",action="store_true",help="cycle through all 16 initial formations before repeating");q.add_argument("--out",required=True);q.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="live Tkinter spectator (default on desktop; --no-watch for headless)");q.add_argument("--deep-visits",type=int,default=0);q.add_argument("--deep-fraction",type=float,default=0.);q.add_argument("--cheap-policy-weight",type=float,default=0.);q.set_defaults(func=selfplay)
     q=sub.add_parser("arena");base(q);engine(q);fsf(q);q.add_argument("--opponent");q.add_argument("--opponent-visits",type=int);q.add_argument("--pairs",type=int,default=20);q.add_argument("--opening-plies",type=int,default=4);q.add_argument("--out");q.add_argument("--arena-parallel",type=int,default=16,help="concurrent games for neural gates, even, 2-512");q.add_argument("--sequential",action="store_true",help="optional anytime-valid paired evidence stopping");q.add_argument("--min-pairs",type=int,default=12);q.add_argument("--alpha",type=float,default=.05);q.add_argument("--screen-pairs",type=int,default=0,help="optional cheap preliminary paired games; 0 disables");q.add_argument("--screen-visits",type=int,default=8);q.add_argument("--screen-min-score",type=float,default=.55);q.set_defaults(func=arena)
     q=sub.add_parser("reanalyse");base(q);fsf(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--positions",type=int,default=512);q.add_argument("--workers",type=int,default=4);q.add_argument("--multipv",type=int,default=8);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--value-mix",type=float,default=.5);q.set_defaults(func=lambda a:reanalyse(a,validate_row,inspect,Teacher))
     a=p.parse_args()
