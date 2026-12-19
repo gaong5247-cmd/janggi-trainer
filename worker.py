@@ -6,6 +6,22 @@ import numpy as np
 from common import features,index,amp_enabled
 from rules import inspect
 
+def legal_indices(legals):
+    """Padded action indices; padding is discarded before CPU softmax."""
+    indices=np.zeros((len(legals),max(map(len,legals))),dtype=np.int64)
+    for j,legal in enumerate(legals):
+        indices[j,:len(legal)]=[index(m) for m in legal]
+    return indices
+
+def packed_outputs(t, logits, values, legals):
+    # Transfer just the legal logits, not all 8,100 actions. WDL and logits
+    # share one device-to-host transfer/synchronization. Keep CPU float64
+    # legal softmax identical to the original inference path.
+    indices=t.from_numpy(legal_indices(legals)).to(logits.device)
+    gathered=logits.gather(1,indices).float()
+    packed=t.cat((values.float().softmax(dim=1),gathered),dim=1).cpu().numpy()
+    return packed[:,3:],packed[:,:3]
+
 class Worker:
     def __init__(self):
         self.net=None
@@ -14,6 +30,9 @@ class Worker:
         self.cache=OrderedDict()
         self.cache_limit=max(0,min(65536,int(os.environ.get("JZ_EVAL_CACHE","8192"))))
         self.requests=self.hits=self.neural=0
+        self.full_logits=os.environ.get("JZ_FULL_LOGITS","0")=="1"
+        self.profile=os.environ.get("JZ_IPC_PROFILE","0")=="1"
+        self.full_bytes=self.sent_bytes=0
         self.last_log=time.monotonic()
         path=os.environ.get("JZ_MODEL","")
         if path:
@@ -49,18 +68,24 @@ class Worker:
                 # Mark pending immediately so identical positions in the same
                 # batch use just one neural evaluation.
                 resolved[key]=None
-                pending.append(key);boards.append(features(current,moves));legals.append(legal)
+                pending.append(key);legals.append(legal)
+                if self.net:boards.append(features(current,moves))
         if pending and self.net:
             t=self.torch
             with t.inference_mode(),t.autocast(device_type=self.device.split(":")[0],dtype=t.float16,enabled=self.amp):
                 logits,values=self.net(t.from_numpy(np.stack(boards)).to(self.device))
-                probs=values.float().softmax(dim=1).cpu().numpy()
-                logits=logits.float().cpu().numpy()
+                if self.full_logits:
+                    probs=values.float().softmax(dim=1).cpu().numpy()
+                    logits=logits.float().cpu().numpy()
+                else:
+                    logits,probs=packed_outputs(t,logits,values,legals)
+                self.full_bytes+=len(pending)*8100*4
+                self.sent_bytes+=logits.size*logits.itemsize
             self.neural+=len(pending)
         for j,key in enumerate(pending):
             legal=legals[j]
             if self.net:
-                a=logits[j,[index(m) for m in legal]].astype(np.float64)
+                a=(logits[j,[index(m) for m in legal]] if self.full_logits else logits[j,:len(legal)]).astype(np.float64)
                 a=np.exp(a-a.max());prior=a/a.sum();value=float(probs[j,0]-probs[j,2])
             else: prior=np.full(len(legal),1/len(legal));value=0.
             resolved[key]=dict(legal=legal,priors=prior.tolist(),value=value,terminal=False)
@@ -80,6 +105,8 @@ class Worker:
         now=time.monotonic()
         if now-self.last_log>=15:
             print(f"JZ: eval requests={self.requests} neural={self.neural} cache hits={self.hits} ({self.hits/max(1,self.requests):.1%})",file=sys.stderr,flush=True)
+            if self.profile and self.full_bytes:
+                print(f"JZ: policy D2H bytes={self.sent_bytes}/{self.full_bytes} (packed/full, WDL excluded)",file=sys.stderr,flush=True)
             self.last_log=now
         return results
 
@@ -91,5 +118,5 @@ def main():
             res={"evaluations":w.evaluate(obj["positions"])}
         except Exception as e:
             traceback.print_exc(file=sys.stderr);res={"error":str(e)}
-        print(json.dumps(res,allow_nan=False),flush=True)
+        print(json.dumps(res,allow_nan=False,separators=(",",":")),flush=True)
 if __name__=="__main__": main()
