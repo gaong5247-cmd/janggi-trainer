@@ -167,6 +167,29 @@ best validation checkpoint is retained. Neither these settings nor the
 heuristic guarantee Elo gains: use independent paired arenas at equal visits.
 No change to Rust or to the network architecture is required.
 
+### Expert continuation (read-only Champion)
+
+`expert_next.bat --champion "C:/path/expertlow.pt" --teacher-data "runs/first/teacher.jsonl"`
+runs one complete candidate experiment using the configured Rust and FSF
+executables. The default is 128 games (32 concurrent), all 16 initial
+formations cycled evenly, 40 stochastic opening plies, 8 visits with 15%
+of positions sampled at 32 visits, and up to 4096 unique FSF reanalysis
+targets using one engine thread per available logical CPU. Defaults are
+adjustable; a random recorded seed is used unless `--seed` is specified.
+
+Training combines the reanalysed dataset with the original teacher data
+at a target 30% teacher fraction (subject to available samples), learning
+rate 0.0001, batch 64, up to three epochs with early stopping and frozen
+Champion distillation. It saves the lowest finite validation loss checkpoint.
+The screening gate uses 12 games at 8 visits; qualified candidates then
+play 48 independent games at 16 visits. No automatic promotion is performed,
+even if the gate passes. All results are stored in a fresh
+`runs/expert_next_<timestamp>/` folder. Use `--replay` for distinct older
+self-play datasets, never supplying both raw and reanalysed versions of
+the same games. Use `--watch` to spectate, or `--help` for all options.
+Actual reanalysis coverage depends on compatible legal positions and FSF
+results. More games and reanalysis require more time; no gain is guaranteed.
+
 ### Fast local learning experiments
 
 For a short experimental generation, start with 32 games, 16 concurrent
