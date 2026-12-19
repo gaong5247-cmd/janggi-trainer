@@ -25,6 +25,12 @@ class Encoding(unittest.TestCase):
         self.assertEqual(x[14].sum(),90)
         self.assertEqual(x[16,1,4],1)
         self.assertEqual(x[17,1,4],1)
+    def test_balanced_openings(self):
+        a=balanced_start_fens(random.Random(23))
+        b=balanced_start_fens(random.Random(23))
+        self.assertEqual(a,b)
+        self.assertEqual(len(set(a)),16)
+        self.assertEqual(set(a),{start_fen(random.Random(i)) for i in range(1000)})
     def test_openings(self):
         rng=random.Random(42);fens={start_fen(rng) for _ in range(1000)}
         self.assertEqual(len(fens),16)
