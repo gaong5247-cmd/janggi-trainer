@@ -238,8 +238,12 @@ python run_cycle.py --engine ../Janggi-zero/target/release/janggi-zero.exe --fsf
 On Linux omit the .exe extension. Use a new run directory each time;
 existing run directories are not overwritten. For a GTX 1660 SUPER,
 start with 16 simultaneous games and 128 visits, batch 128; measure VRAM
-and speed before increasing them. CUDA autocast can work without Tensor Cores
-but throughput depends on device/operations.
+and speed before increasing them. Training and neural inference (including
+self-play and arena) default to FP32. For an optional CUDA FP16 autocast
+comparison, set `$env:JZ_PRECISION = "fp16"` in PowerShell before launching.
+Set `$env:JZ_PRECISION = "fp32"` or remove the variable to restore FP32.
+CPU always uses FP32. Compare throughput on the same model, batch, openings
+and visits; watch VRAM use because FP32 can consume more memory.
 
 ## Individual stages
 ```sh
