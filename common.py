@@ -62,6 +62,18 @@ def start_fen(rng):
     f[0]=rank(False); f[-1]=rank(True)+" w - - 0 1"
     return "/".join(f)
 
+def balanced_start_fens(rng):
+    """One shuffled cycle of all 4 x 4 legal starting formations."""
+    ranks=["r"+left+"a1a"+right+"r" for left in ("nb","bn") for right in ("bn","nb")]
+    fens=[]
+    for top in ranks:
+        for bottom in ranks:
+            f=START.split("/")
+            f[0]=top;f[-1]=bottom.upper()+" w - - 0 1"
+            fens.append("/".join(f))
+    rng.shuffle(fens)
+    return fens
+
 def wdl(score, mate=False):
     if mate:
         if score==0: return [0.,0.,1.]
