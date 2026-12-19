@@ -88,7 +88,7 @@ class Engine(Process):
                    JZ_MODEL=str(Path(model).resolve()) if model else "",JZ_DEVICE=device)
         super().__init__([str(Path(exe).resolve()),"--rpc"],env=env,timeout=600)
     def search(self,positions,visits,noise=False,seed=0):
-        self.send(json.dumps(dict(positions=positions,visits=visits,noise=noise,seed=seed)))
+        self.send(json.dumps(dict(positions=positions,visits=visits,noise=noise,seed=seed),separators=(",",":")))
         response=json.loads(self.recv())
         if "error" in response:raise RuntimeError(response["error"])
         if len(response["reports"])!=len(positions):raise RuntimeError("bad report batch")
