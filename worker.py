@@ -3,7 +3,7 @@
 import os,sys,json,traceback,time
 from collections import OrderedDict
 import numpy as np
-from common import features,index
+from common import features,index,amp_enabled
 from rules import inspect
 
 class Worker:
@@ -22,8 +22,9 @@ class Worker:
             self.torch=torch
             requested=os.environ.get("JZ_DEVICE","auto")
             self.device=("cuda" if torch.cuda.is_available() else "cpu") if requested=="auto" else requested
+            self.amp=amp_enabled(self.device)
             self.net,_=load_model(path,self.device);self.net.eval()
-            print(f"JZ: inference device={self.device} cache={self.cache_limit}",file=sys.stderr,flush=True)
+            print(f"JZ: inference device={self.device} precision={'fp16' if self.amp else 'fp32'} cache={self.cache_limit}",file=sys.stderr,flush=True)
         else:
             print("JZ: no checkpoint; uniform policy and zero value (debug only)",file=sys.stderr)
     def evaluate(self,positions):
@@ -51,7 +52,7 @@ class Worker:
                 pending.append(key);boards.append(features(current,moves));legals.append(legal)
         if pending and self.net:
             t=self.torch
-            with t.inference_mode(),t.autocast(device_type=self.device.split(":")[0],dtype=t.float16,enabled=self.device.startswith("cuda")):
+            with t.inference_mode(),t.autocast(device_type=self.device.split(":")[0],dtype=t.float16,enabled=self.amp):
                 logits,values=self.net(t.from_numpy(np.stack(boards)).to(self.device))
                 probs=values.float().softmax(dim=1).cpu().numpy()
                 logits=logits.float().cpu().numpy()
