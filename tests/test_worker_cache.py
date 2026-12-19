@@ -37,3 +37,28 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(f.call_count,1)
             w.evaluate([p]);self.assertEqual(f.call_count,2)
             self.assertEqual(len(w.cache),0)
+
+
+class PackedOutputTests(unittest.TestCase):
+    def test_indices_preserve_order_and_pass(self):
+        from common import index
+        import numpy as np
+        legals=[["a10i1","e2e2"],["b1c3"]]
+        np.testing.assert_array_equal(worker.legal_indices(legals),[[index("a10i1"),index("e2e2")],[index("b1c3"),0]])
+    def test_packed_matches_full_logits(self):
+        try:
+            import torch
+        except ImportError:self.skipTest("requires torch")
+        import numpy as np
+        from common import index
+        torch.manual_seed(42)
+        for device in ["cpu"]+(["cuda"] if torch.cuda.is_available() else []):
+            logits=torch.randn(3,8100,device=device)
+            values=torch.randn(3,3,device=device)
+            legals=[["a10i1","e2e2"],["b1c3"],["e9e9","a1a2","b1b2"]]
+            with torch.inference_mode():
+                packed,wdl=worker.packed_outputs(torch,logits,values,legals)
+                full=logits.float().cpu().numpy()
+                np.testing.assert_array_equal(wdl,values.float().softmax(dim=1).cpu().numpy())
+                for j,moves in enumerate(legals):
+                    np.testing.assert_array_equal(packed[j,:len(moves)],full[j,[index(m) for m in moves]])
