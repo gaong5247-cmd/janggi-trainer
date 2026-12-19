@@ -96,12 +96,30 @@ use `--no-watch`. The external hanja artwork is bundled offline; see
 Neural-vs-neural gates now batch 16 concurrent games by default, without
 changing visits or the fixed paired-bootstrap promotion rule. The two
 models take turns evaluating their own batch; only complete color-swapped
-pairs are counted, in predetermined opening order. FSF arenas retain their
+pairs are counted, in predetermined opening order. Finished games free
+slots immediately even if an earlier pair has not finished. Progress
+reports both completed games and ordered pairs, plus per-engine batch sizes.
+FSF arenas retain their
 sequential opponent path.
 
 ```bat
 gate.bat --model runs/candidate.pt --opponent runs/champion.pt --visits 16 --pairs 24 --arena-parallel 32 --out runs/gate_fast.json
 ```
+
+To avoid spending a full gate on every weak candidate, opt into a cheap
+preliminary screen with independent openings:
+
+```bat
+gate.bat --model runs/candidate.pt --opponent runs/champion.pt --visits 16 --pairs 24 --arena-parallel 32 --screen-pairs 6 --screen-visits 8 --screen-min-score 0.55 --out runs/gate_screened.json
+```
+
+Only candidates passing the preliminary score threshold (and no capped
+games) proceed to the full gate. Screen results are never used to promote
+or pooled with full-budget results. A rejected screen saves compute but
+can miss a genuinely stronger candidate; use the ordinary full gate to
+recheck uncertain candidates. A passing screen adds overhead before the
+full gate. Reports include the screen, whether the full gate ran, and
+total elapsed time. Use the same flags for an automatic cycle.
 
 For optional sequential evaluation, use `--sequential --pairs 48 --min-pairs 12`.
 The mixture betting e-values use bounded paired scores and an evidence

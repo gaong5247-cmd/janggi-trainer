@@ -32,6 +32,20 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(len(y),len(openings))
         self.assertGreater(max(n for n,_ in c.batches),1)
         self.assertGreater(max(n for n,_ in o.batches),1)
+    def test_refills_before_slow_pair_finishes(self):
+        seen=[]
+        class Tracking(FakeEngine):
+            def search(self,positions,visits):
+                seen.extend((p["fen"],len(p["moves"])) for p in positions)
+                return super().search(positions,visits)
+        a=SimpleNamespace(pairs=3,arena_parallel=4,visits=8,opponent_visits=None,max_plies=20)
+        g=batched_pairs(a,[("10",[]),("2",[]),("3",[])],Tracking("C"),Tracking("O"),fake_inspect)
+        next(g)
+        # Pair 3 must have been searched even before pair 1 was counted.
+        self.assertIn(("3",0),seen)
+        self.assertLess(seen.index(("3",0)),seen.index(("10",9)))
+        self.assertEqual(len(list(g)),2)
+
     def test_capped_and_pair_order(self):
         a=SimpleNamespace(pairs=3,arena_parallel=6,visits=8,opponent_visits=None,max_plies=3)
         out=list(batched_pairs(a,[("10",[]),("2",[]),("1",[])],FakeEngine("C"),FakeEngine("O"),fake_inspect))

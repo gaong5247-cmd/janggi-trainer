@@ -19,39 +19,45 @@ def paired_openings(a, rng, start_fen, random_opening):
 
 
 def batched_pairs(a, openings, candidate, opponent, inspect):
-    """Yield complete pairs in predeclared opening order, not finish order.
+    """Keep active slots full; yield whole pairs in predetermined order.
 
-    This prevents a short winning or losing game from biasing sequential
-    testing. Only whole pairs enter statistics. At most parallel/2 pairs
-    are in flight, and each engine receives a batch of its own moves.
+    Finished scores need only two small records per opening, so an unusually
+    slow first pair must not block scheduling newer pairs. Sequential tests
+    still consume the prespecified prefix, never the finish order.
     """
-    limit=max(1,getattr(a,"arena_parallel",16)//2)
+    limit=getattr(a,"arena_parallel",16)
     openings=iter(openings)
-    active=[];ready={};launched=0;recorded=0
+    active=[];ready={};launched=0;recorded=0;finished=0
     steps=0;start=time.monotonic();last=start
     while recorded<a.pairs:
-        # Limit the reorder window too: never accumulate unbounded ready games.
-        while launched<a.pairs and launched-recorded<limit:
-            fen,opening=next(openings)
-            ready[launched]=[None,None]
-            for color in (0,1):
-                active.append(Game(launched,color,fen,list(opening)))
-            launched+=1
         live=[]
-        for game in active:
+        def classify(game):
+            nonlocal finished
             _,legal,end=inspect(game.fen,game.moves)
             if end is not None:
                 val=end if len(game.moves)%2==game.color else -end
-                ready[game.pair][game.color]=((val+1)/2,False)
+                ready[game.pair][game.color]=((val+1)/2,False);finished+=1
             elif len(game.moves)>=a.max_plies:
-                ready[game.pair][game.color]=(.5,True)
+                ready[game.pair][game.color]=(.5,True);finished+=1
             else:
                 live.append((game,legal))
-        active=[g for g,_ in live]
+        for game in active:classify(game)
+        # Give the caller an opportunity to stop before launching more games.
         while recorded in ready and all(x is not None for x in ready[recorded]):
             pair=ready.pop(recorded);recorded+=1
             yield [x[0] for x in pair],sum(x[1] for x in pair)
         if recorded>=a.pairs:break
+        # The capacity is active GAME count, not outstanding pair count.
+        while launched<a.pairs and len(live)+2<=limit:
+            fen,opening=next(openings)
+            ready[launched]=[None,None]
+            for color in (0,1):classify(Game(launched,color,fen,list(opening)))
+            launched+=1
+        while recorded in ready and all(x is not None for x in ready[recorded]):
+            pair=ready.pop(recorded);recorded+=1
+            yield [x[0] for x in pair],sum(x[1] for x in pair)
+        if recorded>=a.pairs:break
+        active=[g for g,_ in live]
         groups={True:[],False:[]}
         for g,legal in live:groups[len(g.moves)%2==g.color].append((g,legal))
         for is_candidate,engine,budget in ((True,candidate,a.visits),(False,opponent,a.opponent_visits or a.visits)):
@@ -65,7 +71,8 @@ def batched_pairs(a, openings, candidate, opponent, inspect):
                 g.moves.append(move);steps+=1
         now=time.monotonic()
         if now-last>=5:
-            print(f"arena progress pairs={recorded}/{a.pairs} active={len(active)} launched_pairs={launched} plies={steps} speed={steps/max(.001,now-start):.1f} ply/s",flush=True)
+            waiting=sum(all(x is not None for x in v) for v in ready.values())
+            print(f"arena progress pairs={recorded}/{a.pairs} finished_games={finished}/{2*a.pairs} ready_pairs={waiting} active={len(active)} launched_pairs={launched} batch={len(groups[True])}/{len(groups[False])} plies={steps} speed={steps/max(.001,now-start):.1f} ply/s",flush=True)
             last=now
         if not active and recorded<launched:raise RuntimeError("arena pair scheduler stalled")
 
