@@ -321,3 +321,27 @@ GPL-3.0-or-later. Thanks to Fairy-Stockfish and pyffish (GPL rules/teacher),
 AlphaZero and LCZero (research inspiration). We do not redistribute modified
 FSF sources or proprietary networks. Check third-party network/data license
 terms before publishing generated or imported artifacts.
+
+### Rust/Python IPC speedup
+
+Rebuild the companion Rust engine to use buffered typed JSON frames and a
+bounded exact-history cache on the Rust side. The Python worker also gathers
+only legal policy logits before copying them to CPU (instead of all 8,100
+actions), without changing the legal-action softmax or model architecture.
+Both sides remain compatible with the original JSON protocol. Root noise is
+never cached in Rust. Cache entries belong to one immutable worker/model.
+
+PowerShell settings:
+```powershell
+$env:JZ_IPC_PROFILE = "1"
+$env:JZ_RUST_EVAL_CACHE = "4096"
+$env:JZ_FULL_LOGITS = "0"
+```
+The profiler reports avoided evaluations, pipe requests/bytes, JSON
+encode/decode time and worker wait time (the latter includes neural/rules
+compute). Set the cache to 0 and full logits to 1 for an A/B comparison.
+`benchmark_ipc.py --engine PATH --model PATH --device cuda` replays the same
+root positions and visits with both configurations; optionally supply
+`--baseline-engine PATH_TO_OLD_EXE` to include the original Rust transport.
+Scores and move agreement can differ slightly due to floating-point batching.
+No particular end-to-end speedup is guaranteed.
