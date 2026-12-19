@@ -212,7 +212,8 @@ def train(a):
         if not a.resume:raise ValueError("distillation needs --resume Champion")
         anchor,_=load_model(a.resume,device);anchor.eval();anchor.requires_grad_(False)
     opt=torch.optim.AdamW(net.parameters(),lr=a.lr,weight_decay=1e-4)
-    scaler=torch.amp.GradScaler("cuda",enabled=device.startswith("cuda"))
+    amp=amp_enabled(device)
+    scaler=torch.amp.GradScaler("cuda",enabled=amp)
     def collate(rs):
         x=np.stack([features(r["fen"],r["history"]) for r in rs]);legal=np.zeros((len(rs),ACTION_SIZE),bool)
         pi=np.zeros((len(rs),ACTION_SIZE),np.float32)
@@ -228,7 +229,7 @@ def train(a):
             x,legal,pi,wd,pw,own=(z.to(device) for z in (x,legal,pi,wd,pw,own))
             if training:opt.zero_grad(set_to_none=True)
             with torch.set_grad_enabled(training):
-                with torch.autocast(device_type=device.split(":")[0],dtype=torch.float16,enabled=device.startswith("cuda")):
+                with torch.autocast(device_type=device.split(":")[0],dtype=torch.float16,enabled=amp):
                     logits,v=net(x)
                 masked=logits.float().masked_fill(~legal,-1e9)
                 logp=masked.log_softmax(dim=1);logv=v.float().log_softmax(dim=1)
@@ -236,7 +237,7 @@ def train(a):
                 q=-(wd*logv).sum(dim=1).mean()
                 loss=p+q;kd=torch.zeros((),device=device)
                 if training and anchor is not None:
-                    with torch.no_grad(),torch.autocast(device_type=device.split(":")[0],dtype=torch.float16,enabled=device.startswith("cuda")):
+                    with torch.no_grad(),torch.autocast(device_type=device.split(":")[0],dtype=torch.float16,enabled=amp):
                         ref_p,ref_v=anchor(x)
                     rp=ref_p.float().masked_fill(~legal,-1e9).softmax(dim=1);rv=ref_v.float().softmax(dim=1)
                     # KL relative to frozen Champion; real teacher targets remain unregularized.
@@ -253,7 +254,7 @@ def train(a):
         pp,qq,acc,dd=pt/max(weight,1e-12),qt/count,at/max(weight,1e-12),dt/count
         return dict(loss=pp+qq,policy=pp,wdl=qq,top1=acc,distill=dd)
     p=Path(a.out);p.parent.mkdir(parents=True,exist_ok=True);best=float("inf")
-    print(f"device={device} training={len(tr)} validation={len(va)} groups={len(groups)} distill={distill} teacher_train={sum(teacher_target(r) for r in tr)} effective_policy_train={sum(policy_weight(r,legacy) for r in tr):.1f}",flush=True)
+    print(f"device={device} precision={'fp16' if amp else 'fp32'} training={len(tr)} validation={len(va)} groups={len(groups)} distill={distill} teacher_train={sum(teacher_target(r) for r in tr)} effective_policy_train={sum(policy_weight(r,legacy) for r in tr):.1f}",flush=True)
     stale=0
     for ep in range(a.epochs):
         t=epoch(trainloader,True);v=epoch(validloader,False)
