@@ -9,6 +9,7 @@ from common import *
 from rules import inspect,random_opening
 from clients import Teacher,Engine
 from viewer import LiveViewer, game_view, default_watch
+from adaptive import teacher_target, policy_weight, search_groups, reanalyse
 
 def row(game,current,moves,legal,policy,target,source):
     return dict(format=1,variant=VARIANT,game=game,fen=current,history=list(moves[-4:]),
@@ -176,6 +177,8 @@ def validate_row(r):
     if not legal or len(set(legal))!=len(legal) or any(not isinstance(i,int) or not 0<=i<ACTION_SIZE for i in legal):raise ValueError("invalid legal mask")
     if not policy or len({i for i,_ in policy})!=len(policy) or any(i not in legal or not math.isfinite(p) or p<0 for i,p in policy) or abs(sum(p for _,p in policy)-1)>1e-4:raise ValueError("invalid policy")
     if len(w)!=3 or any(not math.isfinite(p) or p<0 for p in w) or abs(sum(w)-1)>1e-4:raise ValueError("invalid WDL")
+    weight=r.get("policy_weight",1.)
+    if not isinstance(weight,(int,float)) or not math.isfinite(weight) or not 0<=weight<=1:raise ValueError("invalid policy weight")
     return r
 
 def train(a):
@@ -183,7 +186,7 @@ def train(a):
     from model import JanggiNet,load_model
     from torch.utils.data import DataLoader
     rows=[validate_row(r) for r in load_rows(a.data)]
-    if a.teacher_fraction==0:rows=[r for r in rows if r["source"]!="fsf"]
+    if a.teacher_fraction==0:rows=[r for r in rows if not teacher_target(r)]
     if not rows:raise ValueError("empty training set")
     rng=random.Random(a.seed);torch.manual_seed(a.seed)
     groups=sorted({r["game"] for r in rows});rng.shuffle(groups)
@@ -192,14 +195,21 @@ def train(a):
     tr=[r for r in rows if r["game"] not in valgroups];va=[r for r in rows if r["game"] in valgroups]
     if a.teacher_fraction is not None:
         def mix(sample):
-            teachers=[r for r in sample if r["source"]=="fsf"]; own=[r for r in sample if r["source"]!="fsf"]
+            teachers=[r for r in sample if teacher_target(r)]; own=[r for r in sample if not teacher_target(r)]
             if not own:return sample
             n=min(len(teachers),int(len(own)*a.teacher_fraction/(1-a.teacher_fraction)))
-            return own+rng.sample(teachers,n)
+            fresh=[r for r in teachers if r.get("target_source")=="fsf_reanalysis"];old=[r for r in teachers if r.get("target_source")!="fsf_reanalysis"]
+            m=min(n,len(fresh));return own+rng.sample(fresh,m)+rng.sample(old,n-m)
         tr,va=mix(tr),mix(va)
+    if not tr or not va:raise ValueError("empty train/validation split")
     device=("cuda" if torch.cuda.is_available() else "cpu") if a.device=="auto" else a.device
     if a.resume:net,state=load_model(a.resume,device);arch=state["arch"]
     else:arch=dict(channels=a.channels,blocks=a.blocks);net=JanggiNet(**arch).to(device)
+    distill=getattr(a,"distill_weight",0.); legacy=getattr(a,"legacy_policy_weight",1.)
+    anchor=None
+    if distill:
+        if not a.resume:raise ValueError("distillation needs --resume Champion")
+        anchor,_=load_model(a.resume,device);anchor.eval();anchor.requires_grad_(False)
     opt=torch.optim.AdamW(net.parameters(),lr=a.lr,weight_decay=1e-4)
     scaler=torch.amp.GradScaler("cuda",enabled=device.startswith("cuda"))
     def collate(rs):
@@ -208,42 +218,59 @@ def train(a):
         for j,r in enumerate(rs):
             legal[j,r["legal"]]=True
             for i,p in r["policy"]:pi[j,i]=p
-        return tuple(torch.from_numpy(z) for z in (x,legal,pi,np.asarray([r["wdl"] for r in rs],np.float32)))
+        return tuple(torch.from_numpy(z) for z in (x,legal,pi,np.asarray([r["wdl"] for r in rs],np.float32),np.asarray([policy_weight(r,legacy) for r in rs],np.float32),np.asarray([not teacher_target(r) for r in rs],np.float32)))
     trainloader=DataLoader(tr,batch_size=a.batch,shuffle=True,collate_fn=collate)
     validloader=DataLoader(va,batch_size=a.batch,shuffle=False,collate_fn=collate)
     def epoch(loader,training):
-        net.train(training);stats=torch.zeros(4,device=device);count=0
-        for x,legal,pi,wd in loader:
-            x,legal,pi,wd=(z.to(device) for z in (x,legal,pi,wd))
+        net.train(training);stats=torch.zeros(5,device=device);count=0
+        for x,legal,pi,wd,pw,own in loader:
+            x,legal,pi,wd,pw,own=(z.to(device) for z in (x,legal,pi,wd,pw,own))
             if training:opt.zero_grad(set_to_none=True)
             with torch.set_grad_enabled(training):
                 with torch.autocast(device_type=device.split(":")[0],dtype=torch.float16,enabled=device.startswith("cuda")):
                     logits,v=net(x)
                 masked=logits.float().masked_fill(~legal,-1e9)
-                p=-(pi*masked.log_softmax(dim=1)).sum(dim=1).mean()
-                q=-(wd*v.float().log_softmax(dim=1)).sum(dim=1).mean()
-                loss=p+q
+                logp=masked.log_softmax(dim=1);logv=v.float().log_softmax(dim=1)
+                per_p=-(pi*logp).sum(dim=1);p=(per_p*pw).sum()/pw.sum().clamp_min(1.)
+                q=-(wd*logv).sum(dim=1).mean()
+                loss=p+q;kd=torch.zeros((),device=device)
+                if training and anchor is not None:
+                    with torch.no_grad(),torch.autocast(device_type=device.split(":")[0],dtype=torch.float16,enabled=device.startswith("cuda")):
+                        ref_p,ref_v=anchor(x)
+                    rp=ref_p.float().masked_fill(~legal,-1e9).softmax(dim=1);rv=ref_v.float().softmax(dim=1)
+                    # KL relative to frozen Champion; real teacher targets remain unregularized.
+                    dp=(rp*(rp.clamp_min(1e-12).log()-logp)).sum(dim=1)
+                    dv=(rv*(rv.clamp_min(1e-12).log()-logv)).sum(dim=1)
+                    kd=((dp+dv)*own).mean()
+                    loss=loss+distill*kd
                 if training:
                     scaler.scale(loss).backward();scaler.unscale_(opt);torch.nn.utils.clip_grad_norm_(net.parameters(),5.)
                     scaler.step(opt);scaler.update()
             n=len(x);count+=n
-            stats+=n*torch.stack((loss.detach(),p.detach(),q.detach(),(masked.argmax(1)==pi.argmax(1)).float().mean()))
-        return dict(zip(("loss","policy","wdl","top1"),(stats/count).cpu().tolist()))
+            stats+=torch.stack(((per_p.detach()*pw).sum(),q.detach()*n,((masked.argmax(1)==pi.argmax(1)).float()*pw).sum(),kd.detach()*n,pw.sum()))
+        pt,qt,at,dt,weight=stats.cpu().tolist()
+        pp,qq,acc,dd=pt/max(weight,1e-12),qt/count,at/max(weight,1e-12),dt/count
+        return dict(loss=pp+qq,policy=pp,wdl=qq,top1=acc,distill=dd)
     p=Path(a.out);p.parent.mkdir(parents=True,exist_ok=True);best=float("inf")
-    print(f"device={device} training={len(tr)} validation={len(va)} groups={len(groups)}",flush=True)
+    print(f"device={device} training={len(tr)} validation={len(va)} groups={len(groups)} distill={distill} teacher_train={sum(teacher_target(r) for r in tr)} effective_policy_train={sum(policy_weight(r,legacy) for r in tr):.1f}",flush=True)
+    stale=0
     for ep in range(a.epochs):
         t=epoch(trainloader,True);v=epoch(validloader,False)
         print(json.dumps(dict(epoch=ep+1,train=t,validation=v)),flush=True)
         if v["loss"]<best:
-            best=v["loss"];tmp=p.with_name(p.name+".tmp")
+            best=v["loss"];stale=0;tmp=p.with_name(p.name+".tmp")
             torch.save(dict(format=1,arch=arch,model=net.state_dict(),validation=v,epoch=ep+1),tmp);replace_with_retry(tmp,p)
+        else:
+            stale+=1
+            if a.patience and stale>=a.patience:print("early stopping: validation did not improve",flush=True);break
     print(f"checkpoint saved: {p}",flush=True)
 
 def selfplay(a):
     if a.visits<2:raise ValueError("self-play requires >=2 visits")
     if not a.model:raise ValueError("self-play requires trained checkpoint")
     rng=random.Random(a.seed); rows=[];run=uuid.uuid4().hex;complete=0;truncated=0
-    launched=0;active=[];steps=0;started=time.monotonic();last_log=started
+    deep=getattr(a,"deep_visits",0);fraction=getattr(a,"deep_fraction",0.);cheap_weight=getattr(a,"cheap_policy_weight",0.)
+    launched=0;active=[];steps=0;deep_rows=0;started=time.monotonic();last_log=started
     print(f"selfplay started games={a.games} parallel={a.parallel} visits={a.visits} device={a.device}",flush=True)
     with LiveViewer(getattr(a,"watch",False)) as viewer, Engine(a.engine,a.model,a.device) as engine:
         while launched<a.games or active:
@@ -266,20 +293,28 @@ def selfplay(a):
             active=live
             viewer.publish(frames,launched=launched,complete=complete,truncated=truncated,rows=len(rows),total=a.games,visits=a.visits)
             if not active:continue
-            reports=engine.search([dict(fen=g["fen"],moves=g["moves"]) for g in active],a.visits,True,rng.randrange(1<<63))
-            for g,report in zip(active,reports):
+            reports=[]
+            for budget,group in search_groups(active,a.visits,deep,fraction,rng).items():
+                batch=engine.search([dict(fen=g["fen"],moves=g["moves"]) for _,g in group],budget,True,rng.randrange(1<<63))
+                reports.extend((i,g,r,budget) for (i,g),r in zip(group,batch))
+            for _,g,report,budget in sorted(reports,key=lambda x:x[0]):
                 policy=report["policy"]
                 if set(x["move"] for x in policy)!=set(g["legal"]):raise RuntimeError("search/rules mismatch")
                 visits=np.array([m["visits"] for m in policy],dtype=np.float64)
                 if visits.sum()<=0:raise RuntimeError("no search visits")
                 pi=visits/visits.sum()
-                g["rows"].append((len(g["moves"]),row(g["id"],g["cur"],g["moves"],g["legal"],[(m["move"],p) for m,p in zip(policy,pi) if p>0],None,"selfplay")))
+                record=row(g["id"],g["cur"],g["moves"],g["legal"],[(m["move"],p) for m,p in zip(policy,pi) if p>0],None,"selfplay")
+                record.update(start_fen=g["fen"],full_history=list(g["moves"]),search_visits=budget,search_value=float(report["value"]))
+                if deep>a.visits and fraction>0:
+                    record["policy_weight"]=1. if budget==deep else cheap_weight
+                    deep_rows+=int(budget==deep)
+                g["rows"].append((len(g["moves"]),record))
                 m=rng.choices([m["move"] for m in policy],pi.tolist())[0] if len(g["moves"])<a.temperature_plies else report["bestmove"]
                 g["moves"].append(m);steps+=1
             now=time.monotonic()
             if now-last_log>=5:
                 elapsed=max(.001,now-started);pending=sum(len(g["rows"]) for g in active)
-                print(f"selfplay launched={launched} complete={complete} truncated={truncated} rows={len(rows)} pending={pending} plies={steps} speed={steps/elapsed:.1f} ply/s elapsed={elapsed:.0f}s",flush=True);last_log=now
+                print(f"selfplay launched={launched} complete={complete} truncated={truncated} rows={len(rows)} pending={pending} plies={steps} deep={deep_rows} speed={steps/elapsed:.1f} ply/s elapsed={elapsed:.0f}s",flush=True);last_log=now
     if not rows:raise RuntimeError("no completed self-play games; increase max plies")
     save_rows(a.out,rows)
     print(f"selfplay games={complete} truncated={truncated} rows={len(rows)}",flush=True)
@@ -331,9 +366,10 @@ def main():
     def engine(q):
         q.add_argument("--engine",required=True);q.add_argument("--model",required=True);q.add_argument("--device",default="auto");q.add_argument("--visits",type=int,default=128);q.add_argument("--max-plies",type=int,default=320)
     q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.add_argument("--workers",type=int,default=0,help="parallel FSF games; 0 = automatic logical CPU budget");q.add_argument("--resume-data",action="store_true",help="continue from an existing teacher JSONL to the total --positions target");q.add_argument("--max-empty-games",type=int,default=12);q.set_defaults(func=teacher_data)
-    q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.set_defaults(func=train)
-    q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--out",required=True);q.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="live Tkinter spectator (default on desktop; --no-watch for headless)");q.set_defaults(func=selfplay)
+    q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.add_argument("--distill-weight",type=float,default=0.);q.add_argument("--legacy-policy-weight",type=float,default=1.);q.add_argument("--patience",type=int,default=1);q.set_defaults(func=train)
+    q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--out",required=True);q.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="live Tkinter spectator (default on desktop; --no-watch for headless)");q.add_argument("--deep-visits",type=int,default=0);q.add_argument("--deep-fraction",type=float,default=0.);q.add_argument("--cheap-policy-weight",type=float,default=0.);q.set_defaults(func=selfplay)
     q=sub.add_parser("arena");base(q);engine(q);fsf(q);q.add_argument("--opponent");q.add_argument("--opponent-visits",type=int);q.add_argument("--pairs",type=int,default=20);q.add_argument("--opening-plies",type=int,default=4);q.add_argument("--out");q.set_defaults(func=arena)
+    q=sub.add_parser("reanalyse");base(q);fsf(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--positions",type=int,default=512);q.add_argument("--workers",type=int,default=4);q.add_argument("--multipv",type=int,default=8);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--value-mix",type=float,default=.5);q.set_defaults(func=lambda a:reanalyse(a,validate_row,inspect,Teacher))
     a=p.parse_args()
     for k in ("seed","positions","nodes","threads","hash_mb","multipv","max_empty_games","max_plies","temperature","channels","blocks","epochs","batch","lr","visits","games","parallel","pairs"):
         if hasattr(a,k) and getattr(a,k)<=0 and k!="seed":p.error(f"--{k.replace('_','-')} must be positive")
@@ -342,5 +378,10 @@ def main():
     if a.command=="teacher" and a.workers<0:p.error("--workers must be >= 0 (0 = auto)")
     if a.command=="arena" and bool(a.fsf)==bool(a.opponent):p.error("choose exactly one of --fsf and --opponent")
     if a.command=="selfplay" and not 1<=a.parallel<=512:p.error("parallel must be in [1,512]")
+    for k in ("distill_weight","legacy_policy_weight","cheap_policy_weight","deep_fraction","value_mix"):
+        if hasattr(a,k) and not 0<=getattr(a,k)<=1:p.error(f"--{k.replace('_','-')} must be in [0,1]")
+    if a.command=="train" and a.patience<0:p.error("--patience must be nonnegative")
+    if a.command=="selfplay" and a.deep_fraction and a.deep_visits<=a.visits:p.error("--deep-visits must exceed --visits")
+    if a.command=="reanalyse" and (not a.fsf or a.workers<1):p.error("reanalyse requires FSF and positive workers")
     a.func(a)
 if __name__=="__main__":main()

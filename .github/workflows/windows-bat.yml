@@ -8,6 +8,8 @@ on:
       - "tests/test_windows_launcher.py"
       - "tests/test_teacher_recovery.py"
       - "pipeline.py"
+      - "adaptive.py"
+      - "tests/test_adaptive.py"
       - "worker.py"
       - "tests/test_worker_cache.py"
       - "run_cycle.py"
@@ -23,6 +25,8 @@ on:
       - "tests/test_windows_launcher.py"
       - "tests/test_teacher_recovery.py"
       - "pipeline.py"
+      - "adaptive.py"
+      - "tests/test_adaptive.py"
       - "worker.py"
       - "tests/test_worker_cache.py"
       - "run_cycle.py"
@@ -64,6 +68,7 @@ jobs:
         working-directory: trainer
         run: |
           call test.bat || exit /b 1
+          call reanalyse.bat --help || exit /b 1
           call teacher.bat --help || exit /b 1
           call train.bat --help || exit /b 1
           call selfplay.bat --help || exit /b 1

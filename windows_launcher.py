@@ -217,6 +217,7 @@ def arguments(config, command):
     data=path(c["teacher_data"]);own=path(c["selfplay_data"])
     champion=path(c["champion"]);candidate=path(c["candidate"])
     if command=="teacher": return [pipeline,"teacher",*teacher,"--threads",c["teacher_threads"],"--workers",c["teacher_workers"],"--hash-mb",c["teacher_hash_mb"],"--positions",c["teacher_positions"],"--nodes",c["teacher_nodes"],"--multipv",c["multipv"],"--out",data]
+    if command=="reanalyse": return [pipeline,"reanalyse",*teacher,"--threads",c["teacher_threads"],"--workers",max(1,c["teacher_workers"] or 4),"--hash-mb",c["teacher_hash_mb"],"--nodes",c["teacher_nodes"],"--multipv",c["multipv"],"--data",own,"--out",ROOT/"data"/"reanalysed.jsonl"]
     if command=="train": return [pipeline,"train",*train,"--data",data,"--out",champion]
     if command=="selfplay": return [pipeline,"selfplay",*engine,"--model",champion,"--games",c["games"],"--parallel",c["parallel"],"--out",own]
     if command=="train_next": return [pipeline,"train",*train,"--data",data,own,"--resume",champion,"--teacher-fraction",c["teacher_fraction"],"--out",candidate]
@@ -265,7 +266,7 @@ def tests(args):
     run([require_venv(),"-m","unittest","discover","-s","tests","-v"],env=env)
 
 COMMANDS={"install":install,"configure":configure,"get_fsf":get_fsf,"build_engine":build_engine,"setup_engines":setup_engines,"doctor":doctor,"test":tests,"play":play}
-STAGES=("teacher","train","selfplay","train_next","arena","gate","cycle")
+STAGES=("teacher","reanalyse","train","selfplay","train_next","arena","gate","cycle")
 def main():
     if len(sys.argv)<2:raise ValueError("Specify a launcher command.")
     cmd,*args=sys.argv[1:]

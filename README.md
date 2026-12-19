@@ -91,6 +91,38 @@ standard Windows Python installation with Tcl/Tk. For a headless environment,
 use `--no-watch`. The external hanja artwork is bundled offline; see
 [artwork attribution and license](assets/janggi/ATTRIBUTION.md).
 
+### Quality-aware training experiments
+
+The default legacy path still works. For selective FSF reanalysis of an
+existing self-play dataset (one thread per local FSF worker):
+
+```bat
+reanalyse.bat --data data/selfplay.jsonl --positions 512 --workers 4 --threads 1 --nodes 2000 --out data/reanalysed.jsonl
+train_next.bat --data data/teacher.jsonl data/reanalysed.jsonl --resume runs/champion.pt --teacher-fraction 0.3 --legacy-policy-weight 0.25 --distill-weight 0.2 --lr 0.0002 --epochs 2 --patience 1 --out runs/candidate_quality.pt
+```
+
+The reanalysis output replaces, rather than duplicates, the original rows.
+Reanalysed rows count within the teacher fraction and are prioritised over
+old teacher rows. Selection is a heuristic with game diversity and random
+coverage; it is not a proven measure of tactical errors. Legacy positions
+have only current FEN and last four moves, so history-dependent legal
+mismatches are skipped and repetition context cannot be reconstructed.
+New self-play rows preserve full history.
+
+For future self-play, choose a small fraction of full-budget positions:
+
+```bat
+selfplay.bat --visits 4 --deep-visits 32 --deep-fraction 0.15 --cheap-policy-weight 0 --games 64 --parallel 64 --out data/quality_selfplay.jsonl
+```
+
+Cheap rows still train the outcome value head, but do not directly train
+policy with a three-visit distribution. Full-budget rows train both heads.
+Frozen-Champion KL distillation on self-play rows is opt-in, and increases
+training compute. Validation reports weighted policy metrics and WDL;
+best validation checkpoint is retained. Neither these settings nor the
+heuristic guarantee Elo gains: use independent paired arenas at equal visits.
+No change to Rust or to the network architecture is required.
+
 ### Fast local learning experiments
 
 For a short experimental generation, start with 32 games, 16 concurrent
