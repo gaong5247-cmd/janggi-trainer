@@ -11,6 +11,13 @@ PLANES = 24
 PIECES = "PNBRACKpnbrack"
 MOVE = re.compile(r"([a-i])(10|[1-9])([a-i])(10|[1-9])\Z")
 
+def amp_enabled(device):
+    """FP32 by default; opt into CUDA FP16 autocast for benchmarks."""
+    precision=os.environ.get("JZ_PRECISION","fp32").strip().lower()
+    if precision not in ("fp32","fp16"):
+        raise ValueError("JZ_PRECISION must be fp32 or fp16")
+    return precision=="fp16" and str(device).startswith("cuda")
+
 def index(move):
     m = MOVE.fullmatch(move)
     if not m: raise ValueError(f"invalid move: {move}")
