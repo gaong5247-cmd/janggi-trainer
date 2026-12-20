@@ -20,11 +20,13 @@ setoption name Threads value 6
 setoption name Hash value 256
 setoption name Use NNUE value false
 isready
-generate_training_data depth 5 nodes 2000 count 100000 random_move_count 8 random_move_max_ply 24 random_multi_pv 4 write_min_ply 5 filter_captures 0 book gensfen_openings.epd seed jz001 set_recommended_uci_options data_format bin output_file_name data/gensfen_001
+generate_training_data depth 5 nodes 2000 count 100000 random_move_count 8 random_move_max_ply 24 random_multi_pv 4 write_min_ply 5 book gensfen_openings.epd seed jz001 set_recommended_uci_options data_format bin output_file_name data/gensfen_001
 quit
 ```
 
 This is a starting configuration, not an experimentally optimal search budget.
+The 260422 LB release rejects `filter_captures`; leave it out on that build.
+Some newer source versions support `filter_captures 0` to retain capture targets.
 If you have a matching Janggi NNUE, set `EvalFile` to its path and the
 generator's `Use NNUE` option appropriately (e.g. `pure` when advertised).
 The supplied EPD book covers all 16 top/bottom horse-elephant formations.
