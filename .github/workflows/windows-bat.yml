@@ -16,6 +16,8 @@ on:
       - "worker.py"
       - "tests/test_worker_cache.py"
       - "run_cycle.py"
+      - "gensfen_import.py"
+      - "tests/test_gensfen_import.py"
       - "curriculum.py"
       - "curriculum_policy.py"
       - "tests/test_curriculum.py"
@@ -39,6 +41,8 @@ on:
       - "worker.py"
       - "tests/test_worker_cache.py"
       - "run_cycle.py"
+      - "gensfen_import.py"
+      - "tests/test_gensfen_import.py"
       - "curriculum.py"
       - "curriculum_policy.py"
       - "tests/test_curriculum.py"
@@ -89,4 +93,5 @@ jobs:
           call gate.bat --help || exit /b 1
           call run_all.bat --help || exit /b 1
           call curriculum.bat --help || exit /b 1
+          call gensfen_import.bat --help || exit /b 1
           call play.bat --help || exit /b 1
