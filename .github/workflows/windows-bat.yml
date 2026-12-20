@@ -16,6 +16,9 @@ on:
       - "worker.py"
       - "tests/test_worker_cache.py"
       - "run_cycle.py"
+      - "curriculum.py"
+      - "curriculum_policy.py"
+      - "tests/test_curriculum.py"
       - "viewer.py"
       - "assets/janggi/**"
       - "tests/test_viewer.py"
@@ -36,6 +39,9 @@ on:
       - "worker.py"
       - "tests/test_worker_cache.py"
       - "run_cycle.py"
+      - "curriculum.py"
+      - "curriculum_policy.py"
+      - "tests/test_curriculum.py"
       - "viewer.py"
       - "assets/janggi/**"
       - "tests/test_viewer.py"
@@ -82,4 +88,5 @@ jobs:
           call arena.bat --help || exit /b 1
           call gate.bat --help || exit /b 1
           call run_all.bat --help || exit /b 1
+          call curriculum.bat --help || exit /b 1
           call play.bat --help || exit /b 1
