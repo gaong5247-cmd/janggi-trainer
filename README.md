@@ -52,6 +52,7 @@ doctor.bat
 | Batch | Action |
 |---|---|
 | `teacher.bat` | FSF MultiPV → data/teacher.jsonl |
+| `gensfen_import.bat` | Native FSF BIN → JSONL ([guide](GENSFEN.md)) |
 | `train.bat` | Initial model → runs/champion.pt |
 | `arena.bat` | Champion vs FSF → runs/fsf-arena.json |
 | `selfplay.bat` | Independent self-play → data/selfplay.jsonl |
