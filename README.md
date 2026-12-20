@@ -345,3 +345,53 @@ root positions and visits with both configurations; optionally supply
 `--baseline-engine PATH_TO_OLD_EXE` to include the original Rust transport.
 Scores and move agreement can differ slightly due to floating-point batching.
 No particular end-to-end speedup is guaranteed.
+
+### Adaptive teacher-to-self-play curriculum (separate experiment)
+
+Start from an existing read-only Champion, for example `expertlow.pt`:
+
+```powershell
+.\curriculum.bat --run runs/curriculum_001 --champion "C:/path/expertlow.pt" --teacher-data "runs/first/teacher.jsonl" --replay "runs/expert_v4/reanalysed.jsonl" --start-teacher 0.85 --generations 100
+```
+
+The nominal linear schedule starts at 85% FSF-labelled rows and aims for
+0% after 100 generations. It **only lowers the ratio on a successful full
+paired gate**, by at most two percentage points at a time. Three consecutive
+non-promotions raise the ratio by three points (capped at 90%). A screen
+rejection is inconclusive, not evidence of regression. It never promotes
+directly from a screen. All parameters are adjustable, including
+`--start-teacher` (e.g. 0.80 or 0.90 after a controlled ratio experiment).
+
+Each generation generates balanced self-play and selectively reanalyses new
+games. The FSF reanalysis limit decreases with the ratio and is capped at
+half the new rows. The rolling replay contains the last eight generations;
+at zero teacher fraction raw self-play is used and FSF reanalysis is skipped.
+Search visits rise from 16 to 32 as teacher dependence decreases. The model
+architecture is preserved; training defaults to 18,007 train rows maximum,
+2,000 validation rows maximum, batch 128, learning rate 0.0001, maximum four
+epochs and best validation checkpoint selection. The strict mixture samples
+both pools without replacement to stay close to the requested fraction
+(rounding to whole rows); if one pool is scarce the total sample count drops.
+Reanalysed rows count as teacher, with a target 55% share of teacher rows when
+available. Actual train/validation counts are logged separately. The previous
+training defaults and expert_next command are unchanged.
+
+New outputs live in the named run folder; original Champion and data are
+read-only. Every completed stage is published atomically and reused on resume.
+An interrupted stage restarts (unfinished temporary outputs are retained).
+The original teacher/replay files are SHA-256 checked on resume. The
+`state.json` file contains every gate decision, actual ratio and current
+Champion path; `champion.pt` is the latest accepted copy. Never run two
+processes on the same folder.
+
+```powershell
+.\curriculum.bat --run runs/curriculum_001 --resume
+# Extend an existing run; the nominal target generation stays unchanged:
+.\curriculum.bat --run runs/curriculum_001 --resume --generations 150
+```
+
+If abruptly terminated while the run lock remains, remove its
+`curriculum.lock` only after confirming the previous process is no longer
+running. A run may reach generation 100 without reaching zero teacher
+fraction; the schedule is gated by actual results, not a guarantee of Elo
+improvement. Use `--help` to configure compute budgets and adaptation.
