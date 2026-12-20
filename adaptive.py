@@ -126,3 +126,33 @@ def reanalyse(a, validate, inspect, Teacher):
     if not done:raise RuntimeError("FSF returned no usable PVs")
     save_rows(a.out,rows)
     print(f"saved {len(rows)} rows, reanalysed={done}; use this file instead of original",flush=True)
+
+
+def strict_teacher_mix(rows, fraction, rng, limit=0, reanalysis_share=.55):
+    """Largest feasible sample close to requested ratio, without replacement.
+
+    Unlike legacy mixing, this can reduce either pool when the other one is
+    scarce. Relabelled self-play counts as teacher data. Train/validation must
+    already be separated by game before calling.
+    """
+    if not 0<=fraction<1 or limit<0 or not 0<=reanalysis_share<=1:
+        raise ValueError("invalid strict mixture")
+    teacher=[r for r in rows if teacher_target(r)]
+    own=[r for r in rows if not teacher_target(r)]
+    if not own or (fraction>0 and not teacher):
+        raise ValueError("strict mixture needs self-play and, for nonzero ratio, teacher rows")
+    lo,hi=0,min(len(rows),limit or len(rows))
+    while lo<hi:
+        n=(lo+hi+1)//2
+        nt=round(n*fraction)
+        if nt<=len(teacher) and n-nt<=len(own):lo=n
+        else:hi=n-1
+    n=lo;nt=round(n*fraction);no=n-nt
+    if not no or (fraction>0 and not nt):
+        raise ValueError("not enough data for the requested teacher fraction")
+    fresh=[r for r in teacher if r.get("target_source")=="fsf_reanalysis"]
+    old=[r for r in teacher if r.get("target_source")!="fsf_reanalysis"]
+    nf=max(nt-len(old),min(len(fresh),nt,round(nt*reanalysis_share)))
+    result=rng.sample(own,no)+rng.sample(fresh,nf)+rng.sample(old,nt-nf)
+    rng.shuffle(result)
+    return result
