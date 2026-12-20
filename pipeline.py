@@ -9,7 +9,7 @@ from common import *
 from rules import inspect,random_opening
 from clients import Teacher,Engine
 from viewer import LiveViewer, game_view, default_watch
-from adaptive import teacher_target, policy_weight, search_groups, reanalyse
+from adaptive import teacher_target, policy_weight, search_groups, reanalyse, strict_teacher_mix
 from arena_batch import paired_openings, batched_pairs, evidence, sequential_decision
 
 def row(game,current,moves,legal,policy,target,source):
@@ -194,7 +194,14 @@ def train(a):
     if len(groups)<2:raise ValueError("need >=2 distinct games for held-out validation")
     valgroups=set(groups[:max(1,len(groups)//10)])
     tr=[r for r in rows if r["game"] not in valgroups];va=[r for r in rows if r["game"] in valgroups]
-    if a.teacher_fraction is not None:
+    if getattr(a,"strict_teacher_fraction",False):
+        tr=strict_teacher_mix(tr,a.teacher_fraction,rng,getattr(a,"train_positions",0),getattr(a,"reanalysis_share",.55))
+        va=strict_teacher_mix(va,a.teacher_fraction,rng,getattr(a,"validation_positions",0),getattr(a,"reanalysis_share",.55))
+        print(json.dumps({"curriculum_mix":{"target_teacher_fraction":a.teacher_fraction,
+              "train_rows":len(tr),"train_teacher":sum(map(teacher_target,tr)),
+              "train_reanalysis":sum(r.get("target_source")=="fsf_reanalysis" for r in tr),
+              "validation_rows":len(va),"validation_teacher":sum(map(teacher_target,va))}}),flush=True)
+    elif a.teacher_fraction is not None:
         def mix(sample):
             teachers=[r for r in sample if teacher_target(r)]; own=[r for r in sample if not teacher_target(r)]
             if not own:return sample
@@ -438,7 +445,7 @@ def main():
     def engine(q):
         q.add_argument("--engine",required=True);q.add_argument("--model",required=True);q.add_argument("--device",default="auto");q.add_argument("--visits",type=int,default=128);q.add_argument("--max-plies",type=int,default=320)
     q=sub.add_parser("teacher");base(q);fsf(q);q.add_argument("--positions",type=int,default=20000);q.add_argument("--multipv",type=int,default=8);q.add_argument("--max-plies",type=int,default=200);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--out",required=True);q.add_argument("--workers",type=int,default=0,help="parallel FSF games; 0 = automatic logical CPU budget");q.add_argument("--resume-data",action="store_true",help="continue from an existing teacher JSONL to the total --positions target");q.add_argument("--max-empty-games",type=int,default=12);q.set_defaults(func=teacher_data)
-    q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.add_argument("--distill-weight",type=float,default=0.);q.add_argument("--legacy-policy-weight",type=float,default=1.);q.add_argument("--patience",type=int,default=1);q.set_defaults(func=train)
+    q=sub.add_parser("train");base(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--resume");q.add_argument("--channels",type=int,default=96);q.add_argument("--blocks",type=int,default=6);q.add_argument("--epochs",type=int,default=3);q.add_argument("--batch",type=int,default=128);q.add_argument("--lr",type=float,default=.001);q.add_argument("--device",default="auto");q.add_argument("--teacher-fraction",type=float);q.add_argument("--strict-teacher-fraction",action="store_true");q.add_argument("--train-positions",type=int,default=0);q.add_argument("--validation-positions",type=int,default=0);q.add_argument("--reanalysis-share",type=float,default=.55);q.add_argument("--distill-weight",type=float,default=0.);q.add_argument("--legacy-policy-weight",type=float,default=1.);q.add_argument("--patience",type=int,default=1);q.set_defaults(func=train)
     q=sub.add_parser("selfplay");base(q);engine(q);q.add_argument("--games",type=int,default=64);q.add_argument("--parallel",type=int,default=16);q.add_argument("--temperature-plies",type=int,default=24);q.add_argument("--balanced-openings",action="store_true",help="cycle through all 16 initial formations before repeating");q.add_argument("--out",required=True);q.add_argument("--watch",action=argparse.BooleanOptionalAction,default=default_watch(),help="live Tkinter spectator (default on desktop; --no-watch for headless)");q.add_argument("--deep-visits",type=int,default=0);q.add_argument("--deep-fraction",type=float,default=0.);q.add_argument("--cheap-policy-weight",type=float,default=0.);q.set_defaults(func=selfplay)
     q=sub.add_parser("arena");base(q);engine(q);fsf(q);q.add_argument("--opponent");q.add_argument("--opponent-visits",type=int);q.add_argument("--pairs",type=int,default=20);q.add_argument("--opening-plies",type=int,default=4);q.add_argument("--out");q.add_argument("--arena-parallel",type=int,default=16,help="concurrent games for neural gates, even, 2-512");q.add_argument("--sequential",action="store_true",help="optional anytime-valid paired evidence stopping");q.add_argument("--min-pairs",type=int,default=12);q.add_argument("--alpha",type=float,default=.05);q.add_argument("--screen-pairs",type=int,default=0,help="optional cheap preliminary paired games; 0 disables");q.add_argument("--screen-visits",type=int,default=8);q.add_argument("--screen-min-score",type=float,default=.55);q.set_defaults(func=arena)
     q=sub.add_parser("reanalyse");base(q);fsf(q);q.add_argument("--data",nargs="+",required=True);q.add_argument("--out",required=True);q.add_argument("--positions",type=int,default=512);q.add_argument("--workers",type=int,default=4);q.add_argument("--multipv",type=int,default=8);q.add_argument("--temperature",type=float,default=100.);q.add_argument("--value-mix",type=float,default=.5);q.set_defaults(func=lambda a:reanalyse(a,validate_row,inspect,Teacher))
@@ -456,6 +463,7 @@ def main():
     for k in ("distill_weight","legacy_policy_weight","cheap_policy_weight","deep_fraction","value_mix"):
         if hasattr(a,k) and not 0<=getattr(a,k)<=1:p.error(f"--{k.replace('_','-')} must be in [0,1]")
     if a.command=="train" and a.patience<0:p.error("--patience must be nonnegative")
+    if a.command=="train" and (a.train_positions<0 or a.validation_positions<0 or not 0<=a.reanalysis_share<=1 or (a.strict_teacher_fraction and a.teacher_fraction is None) or ((a.train_positions or a.validation_positions) and not a.strict_teacher_fraction)):p.error("strict mixture needs teacher fraction, nonnegative position limits and valid reanalysis share")
     if a.command=="selfplay" and a.deep_fraction and a.deep_visits<=a.visits:p.error("--deep-visits must exceed --visits")
     if a.command=="reanalyse" and (not a.fsf or a.workers<1):p.error("reanalyse requires FSF and positive workers")
     a.func(a)
